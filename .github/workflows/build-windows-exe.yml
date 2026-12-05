@@ -1,0 +1,133 @@
+name: Build Windows EXE (Setup + Portable)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Version tag for GitHub Release (e.g. v2.3.0)'
+        required: false
+        default: 'v2.3.0'
+        type: string
+      create_github_release:
+        description: 'Publish Setup.exe & Portable.exe as a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build FFmpeg Studio Windows (Setup + Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests (format guard, i18n, engine)
+        run: cargo test --locked --verbose || cargo test --verbose
+
+      - name: Compile native Windows Release EXE
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Portable EXE & Portable ZIP
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/FFmpegStudio.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found at $exe"
+          }
+          New-Item -ItemType Directory -Force -Path "dist/portable_bundle" | Out-Null
+          Copy-Item $exe "dist/FFmpegStudio.exe" -Force
+          Copy-Item $exe "dist/FFmpegStudio-Portable.exe" -Force
+          Copy-Item $exe "dist/portable_bundle/FFmpegStudio-Portable.exe" -Force
+          Set-Content -Path "dist/portable_bundle/portable.flag" -Value "ManhLuu Portable Mode — FFmpeg Studio v2.3.0 (06UDPM1 - lic.edu.vn)" -Encoding UTF8
+          Copy-Item "README.md" "dist/portable_bundle/README.md" -Force
+          Copy-Item "LICENSE" "dist/portable_bundle/LICENSE" -Force
+          Compress-Archive -Path "dist/portable_bundle/*" -DestinationPath "dist/FFmpegStudio-Portable-ManhLuu.zip" -Force
+
+      - name: Build Windows Installer EXE (NSIS)
+        shell: pwsh
+        run: |
+          $makensis = @(
+            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+          if (-not $makensis) {
+            choco install nsis -y
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+
+          & $makensis "installer/setup.nsi"
+          if (-not (Test-Path "dist/FFmpegStudio-Setup.exe")) {
+            throw "NSIS failed to produce dist/FFmpegStudio-Setup.exe"
+          }
+
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist/FFmpegStudio-Setup.exe",
+            "dist/FFmpegStudio-Portable.exe",
+            "dist/FFmpegStudio-Portable-ManhLuu.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $f -Leaf
+            "$hash  $name"
+          }
+          Set-Content -Path "dist/SHA256SUMS.txt" -Value $lines -Encoding UTF8
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload Windows EXE Artifacts (Setup + Portable)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFmpegStudio-Windows-ManhLuu
+          retention-days: 30
+          path: |
+            dist/FFmpegStudio-Setup.exe
+            dist/FFmpegStudio-Portable.exe
+            dist/FFmpegStudio-Portable-ManhLuu.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (on v* tag or manual release toggle)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_github_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: FFmpeg Studio ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }} — ManhLuu (06UDPM1 · lic.edu.vn)
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## FFmpeg Studio (Open Source Rust Edition) — Windows Releases
+            **Tác giả**: **ManhLuu — Sinh viên lớp 06UDPM1 tại Trường Cao đẳng Lý Thái Tổ** ([lic.edu.vn](https://lic.edu.vn))
+            **Mã nguồn mở (MIT)**: https://github.com/manhokok · **Telegram**: [@FumiMitsu](https://t.me/FumiMitsu) · **PayPal**: [@yanagifumimitsu](https://paypal.me/yanagifumimitsu)
+
+            ### Gói tải về trong bản phát hành này
+            - **`FFmpegStudio-Setup.exe`** — Bản cài đặt chuẩn Windows (Start Menu, Desktop shortcut, menu chuột phải Windows Explorer).
+            - **`FFmpegStudio-Portable.exe`** — Bản chạy liền 1 tệp duy nhất, tự động lưu cấu hình cạnh tệp `.exe`.
+            - **`FFmpegStudio-Portable-ManhLuu.zip`** — Bản Portable đóng gói đầy đủ kèm `portable.flag`, `README.md`, `LICENSE`.
+            - **`SHA256SUMS.txt`** — Mã kiểm tra toàn vẹn SHA-256.
+          files: |
+            dist/FFmpegStudio-Setup.exe
+            dist/FFmpegStudio-Portable.exe
+            dist/FFmpegStudio-Portable-ManhLuu.zip
+            dist/SHA256SUMS.txt
