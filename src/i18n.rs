@@ -527,6 +527,55 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         ("es", "donate_paypal") => "Apoyar en PayPal",
         (_, "donate_paypal") => "Ủng hộ PayPal",
 
+        ("en", "fmt_error_header") => "Cannot Convert — Format or Codec Mismatch",
+        ("zh", "fmt_error_header") => "无法转换 — 格式或编码器不兼容",
+        ("ja", "fmt_error_header") => "変換できません — 形式またはコーデック不一致",
+        ("ko", "fmt_error_header") => "변환 불가 — 파일 형식 또는 코덱 불일치",
+        ("es", "fmt_error_header") => "No se puede convertir — Formato incompatible",
+        (_, "fmt_error_header") => "Không thể chuyển đổi — Phát hiện sai định dạng / Codec",
+
+        ("en", "fmt_warn_header") => "Format Compatibility Warning",
+        ("zh", "fmt_warn_header") => "格式兼容性警告",
+        ("ja", "fmt_warn_header") => "形式の互換性警告",
+        ("ko", "fmt_warn_header") => "형식 호환성 경고",
+        ("es", "fmt_warn_header") => "Advertencia de compatibilidad",
+        (_, "fmt_warn_header") => "Cảnh báo tương thích định dạng",
+
+        ("en", "fmt_fix_audio") => "Switch to Audio Mode",
+        ("zh", "fmt_fix_audio") => "切换到音频模式",
+        ("ja", "fmt_fix_audio") => "音声モードに切替",
+        ("ko", "fmt_fix_audio") => "오디오 모드로 전환",
+        ("es", "fmt_fix_audio") => "Cambiar a Audio",
+        (_, "fmt_fix_audio") => "Chuyển sang Tách / Đổi âm thanh",
+
+        ("en", "fmt_fix_codecs") => "Auto-Fix Compatible Codecs",
+        ("zh", "fmt_fix_codecs") => "自动匹配兼容编码器",
+        ("ja", "fmt_fix_codecs") => "互換コーデックを自動設定",
+        ("ko", "fmt_fix_codecs") => "호환 코덱 자동 설정",
+        ("es", "fmt_fix_codecs") => "Ajustar códecs compatibles",
+        (_, "fmt_fix_codecs") => "Tự chọn Codec chuẩn",
+
+        ("en", "fmt_fix_reencode") => "Enable Re-encode Merge",
+        ("zh", "fmt_fix_reencode") => "启用重编码合并",
+        ("ja", "fmt_fix_reencode") => "再エンコード結合を有効化",
+        ("ko", "fmt_fix_reencode") => "재인코딩 병합 켜기",
+        ("es", "fmt_fix_reencode") => "Activar recodificación",
+        (_, "fmt_fix_reencode") => "Bật Encode lại khi ghép",
+
+        ("en", "fmt_fix_remove") => "Remove Invalid Files",
+        ("zh", "fmt_fix_remove") => "移除无效文件",
+        ("ja", "fmt_fix_remove") => "無効なファイルを削除",
+        ("ko", "fmt_fix_remove") => "잘못된 파일 제거",
+        ("es", "fmt_fix_remove") => "Quitar archivos inválidos",
+        (_, "fmt_fix_remove") => "Xóa tệp sai định dạng",
+
+        ("en", "school_website") => "Ly Thai To College Website",
+        ("zh", "school_website") => "李太祖高等专科学校官网",
+        ("ja", "school_website") => "リタイトー短期大学 公式サイト",
+        ("ko", "school_website") => "리타이또 대학 홈페이지",
+        ("es", "school_website") => "Sitio web Colegio Ly Thai To",
+        (_, "school_website") => "Trang chủ Trường Cao đẳng Lý Thái Tổ",
+
         _ => "",
     }
 }

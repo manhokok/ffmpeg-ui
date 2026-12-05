@@ -1,6 +1,6 @@
 [package]
 name = "ffmpeg-studio-manhluu"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 authors = ["ManhLuu <yanagifumimitsu@gmail.com>"]
 description = "FFmpeg Studio — 100% Open Source Native Rust Video, Audio & GIF Converter by ManhLuu"

@@ -1,12 +1,15 @@
 ; =====================================================================
-;  Inno Setup Script — FFmpeg Studio (Rust Edition) by ManhLuu
+;  Inno Setup Script — FFmpeg Studio v2.3.0 (Open Source Rust Edition)
+;  Author: ManhLuu — Sinh vien lop 06UDPM1, Truong Cao dang Ly Thai To (lic.edu.vn)
+;  GitHub: https://github.com/manhokok (MIT License)
 ;  Output: dist\FFmpegStudio-Setup.exe (Installer Edition)
 ; =====================================================================
 
 #define MyAppName "FFmpeg Studio"
-#define MyAppVersion "2.0.0"
-#define MyAppPublisher "ManhLuu"
-#define MyAppURL "https://t.me/FumiMitsu"
+#define MyAppVersion "2.3.0"
+#define MyAppPublisher "ManhLuu (06UDPM1 — lic.edu.vn)"
+#define MyAppURL "https://github.com/manhokok"
+#define MyAppSchoolURL "https://lic.edu.vn"
 #define MyAppExeName "FFmpegStudio.exe"
 
 [Setup]
@@ -16,8 +19,10 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion} — ManhLuu
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL=mailto:yanagifumimitsu@gmail.com
+AppSupportURL={#MyAppSchoolURL}
 AppUpdatesURL={#MyAppURL}
+SetupIconFile=..\assets\app_icon.ico
+LicenseFile=..\LICENSE
 DefaultDirName={autopf}\ManhLuu\FFmpegStudio
 DefaultGroupName=FFmpeg Studio (ManhLuu)
 DisableProgramGroupPage=yes
@@ -34,22 +39,23 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Tạo biểu tượng ngoài màn hình Desktop"; GroupDescription: "Tùy chọn bổ sung:"
-Name: "contextmenu"; Description: "Thêm 'Chuyển đổi bằng FFmpeg Studio' vào menu chuột phải Windows"; GroupDescription: "Tùy chọn bổ sung:"
+Name: "desktopicon"; Description: "Tao bieu tuong ngoai man hinh Desktop"; GroupDescription: "Tuy chon bo sung:"
+Name: "contextmenu"; Description: "Them 'Chuyen doi bang FFmpeg Studio' vao menu chuot phai Windows"; GroupDescription: "Tuy chon bo sung:"
 
 [Files]
-Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\Gỡ cài đặt {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{group}\Go cai dat {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; Optional Windows Explorer right-click integration
-Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: ""; ValueData: "Chuyển đổi bằng FFmpeg Studio (ManhLuu)"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: ""; ValueData: "Chuyen doi bang FFmpeg Studio (ManhLuu)"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Khởi chạy {#MyAppName} ngay"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Khoi chay {#MyAppName} ngay"; Flags: nowait postinstall skipifsilent

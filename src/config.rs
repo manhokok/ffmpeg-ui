@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const APP_VERSION: &str = "2.2.0";
+pub const APP_VERSION: &str = "2.3.0";
 pub const AUTHOR_NAME: &str = "ManhLuu";
+pub const AUTHOR_AFFILIATION: &str =
+    "ManhLuu — Sinh viên lớp 06UDPM1 tại Trường Cao đẳng Lý Thái Tổ";
+pub const AUTHOR_SCHOOL_DOMAIN: &str = "lic.edu.vn";
+pub const AUTHOR_SCHOOL_URL: &str = "https://lic.edu.vn";
 pub const AUTHOR_GITHUB: &str = "github.com/manhokok";
 pub const AUTHOR_GITHUB_URL: &str = "https://github.com/manhokok";
 pub const AUTHOR_EMAIL: &str = "yanagifumimitsu@gmail.com";
@@ -11,7 +15,8 @@ pub const AUTHOR_TELEGRAM_URL: &str = "https://t.me/FumiMitsu";
 pub const AUTHOR_PAYPAL: &str = "@yanagifumimitsu";
 pub const AUTHOR_PAYPAL_URL: &str = "https://paypal.me/yanagifumimitsu";
 pub const LICENSE_LINE: &str = "MIT License · 100% Open Source";
-pub const COPYRIGHT_LINE: &str = "© 2026 ManhLuu — FFmpeg Studio v2.2.0 (Open Source Rust Edition)";
+pub const COPYRIGHT_LINE: &str =
+    "© 2026 ManhLuu (06UDPM1 · Cao đẳng Lý Thái Tổ) — FFmpeg Studio v2.3.0 (Open Source Rust)";
 pub const FFMPEG_MANUAL_URL: &str = "https://www.gyan.dev/ffmpeg/builds/";
 pub const FFMPEG_OFFICIAL_URL: &str = "https://ffmpeg.org/download.html";
 

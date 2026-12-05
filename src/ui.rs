@@ -1,12 +1,13 @@
 use crate::config::{
-    self, AppConfig, AppTheme, ResumePolicy, RuntimeMode, APP_VERSION, AUTHOR_EMAIL,
-    AUTHOR_GITHUB, AUTHOR_GITHUB_URL, AUTHOR_NAME, AUTHOR_PAYPAL, AUTHOR_PAYPAL_URL,
-    AUTHOR_TELEGRAM, AUTHOR_TELEGRAM_URL, COPYRIGHT_LINE, FFMPEG_MANUAL_URL, FFMPEG_OFFICIAL_URL,
-    LICENSE_LINE,
+    self, AppConfig, AppTheme, ResumePolicy, RuntimeMode, APP_VERSION, AUTHOR_AFFILIATION,
+    AUTHOR_EMAIL, AUTHOR_GITHUB, AUTHOR_GITHUB_URL, AUTHOR_NAME, AUTHOR_PAYPAL, AUTHOR_PAYPAL_URL,
+    AUTHOR_SCHOOL_DOMAIN, AUTHOR_SCHOOL_URL, AUTHOR_TELEGRAM, AUTHOR_TELEGRAM_URL, COPYRIGHT_LINE,
+    FFMPEG_MANUAL_URL, FFMPEG_OFFICIAL_URL, LICENSE_LINE,
 };
 use crate::ffmpeg_engine::{
-    self, AudioProOptions, ConversionJob, GifProOptions, MergeProOptions, RunnerEvent,
-    SimpleExtraOptions, SimpleQuality, SimpleTask, SubWmOptions, VideoProOptions,
+    self, AudioProOptions, ConversionJob, GifProOptions, MediaKind, MergeProOptions, RunnerEvent,
+    SimpleExtraOptions, SimpleQuality, SimpleTask, SubWmOptions, ValidationFix, ValidationIssue,
+    ValidationSeverity, VideoProOptions,
 };
 use crate::hardware::{self, GpuAccel, HardwareInfo, InstallEvent, MediaInfo, ProbeResult};
 use crate::i18n::{tr, LANGUAGES};
@@ -505,8 +506,68 @@ impl FFmpegStudioApp {
         ffmpeg_engine::format_command_preview(&self.cfg.ffmpeg_path, &args)
     }
 
+    fn compute_validation_issues(&self) -> Vec<ValidationIssue> {
+        let paths: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
+        let dev_idx = match self.dev_tab {
+            DevTab::Video => 0,
+            DevTab::Audio => 1,
+            DevTab::Gif => 2,
+            DevTab::Merge => 3,
+            DevTab::SubWm => 4,
+            DevTab::Custom => 5,
+        };
+        ffmpeg_engine::validate_conversion_plan(
+            &self.active_cfg().lang,
+            self.active_cfg().developer_mode,
+            &paths,
+            self.simple_task,
+            &self.simple_extra,
+            dev_idx,
+            &self.video_opt,
+            &self.audio_opt,
+            &self.merge_opt,
+            &self.sub_opt,
+            &self.custom_args,
+        )
+    }
+
+    fn apply_validation_fix(&mut self, fix: ValidationFix) {
+        match fix {
+            ValidationFix::SwitchExtractAudio => {
+                self.simple_task = SimpleTask::ExtractAudio;
+            }
+            ValidationFix::SwitchDevAudio => {
+                self.dev_tab = DevTab::Audio;
+            }
+            ValidationFix::AutoFixCodecs => {
+                let (vc, ac) = ffmpeg_engine::auto_codecs_for_container(&self.video_opt.format);
+                self.video_opt.vcodec = vc.to_string();
+                self.video_opt.acodec = ac.to_string();
+            }
+            ValidationFix::EnableMergeReencode => {
+                self.merge_opt.reencode = true;
+            }
+            ValidationFix::RemoveInvalidFiles => {
+                self.items.retain(|item| {
+                    matches!(
+                        ffmpeg_engine::detect_media_kind(&item.path),
+                        MediaKind::Video | MediaKind::Audio
+                    )
+                });
+            }
+        }
+    }
+
     fn start_jobs(&mut self) {
         if self.running || self.items.is_empty() {
+            return;
+        }
+        let issues = self.compute_validation_issues();
+        if let Some(err) = issues
+            .iter()
+            .find(|i| i.severity == ValidationSeverity::Error)
+        {
+            self.status_line = err.message.clone();
             return;
         }
         let ff = PathBuf::from(self.cfg.ffmpeg_path.trim());
@@ -1093,6 +1154,8 @@ impl eframe::App for FFmpegStudioApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(COPYRIGHT_LINE);
+                    ui.separator();
+                    ui.hyperlink_to(AUTHOR_SCHOOL_DOMAIN, AUTHOR_SCHOOL_URL);
                     ui.separator();
                     ui.hyperlink_to(format!("GitHub: {AUTHOR_GITHUB}"), AUTHOR_GITHUB_URL);
                     ui.separator();
@@ -1719,6 +1782,94 @@ impl eframe::App for FFmpegStudioApp {
 
                             ui.add_space(12.0);
 
+                            // 2b. Format & Codec Compatibility Guard
+                            let validation_issues = self.compute_validation_issues();
+                            let has_blocking_error = validation_issues
+                                .iter()
+                                .any(|i| i.severity == ValidationSeverity::Error);
+                            let mut pending_fix: Option<ValidationFix> = None;
+
+                            if !validation_issues.is_empty() {
+                                let is_dark = theme == AppTheme::Dark;
+                                let (bg, border, title_col) = if has_blocking_error {
+                                    (
+                                        if is_dark {
+                                            egui::Color32::from_rgba_unmultiplied(69, 10, 10, 235)
+                                        } else {
+                                            egui::Color32::from_rgba_unmultiplied(254, 242, 242, 245)
+                                        },
+                                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(220, 38, 38)),
+                                        if is_dark {
+                                            egui::Color32::from_rgb(254, 202, 202)
+                                        } else {
+                                            egui::Color32::from_rgb(153, 27, 27)
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        if is_dark {
+                                            egui::Color32::from_rgba_unmultiplied(69, 26, 3, 235)
+                                        } else {
+                                            egui::Color32::from_rgba_unmultiplied(255, 251, 235, 245)
+                                        },
+                                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(217, 119, 6)),
+                                        if is_dark {
+                                            egui::Color32::from_rgb(253, 230, 138)
+                                        } else {
+                                            egui::Color32::from_rgb(146, 64, 14)
+                                        },
+                                    )
+                                };
+
+                                egui::Frame::none()
+                                    .fill(bg)
+                                    .stroke(border)
+                                    .rounding(egui::Rounding::same(14.0))
+                                    .inner_margin(egui::Margin::same(14.0))
+                                    .show(ui, |ui| {
+                                        let header = if has_blocking_error {
+                                            tr(&lang, "fmt_error_header")
+                                        } else {
+                                            tr(&lang, "fmt_warn_header")
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!("⚠  {header}"))
+                                                .strong()
+                                                .size(15.0)
+                                                .color(title_col),
+                                        );
+                                        ui.add_space(6.0);
+                                        for iss in &validation_issues {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(&iss.message);
+                                                if let Some(fix) = iss.fix {
+                                                    let fix_key = match fix {
+                                                        ValidationFix::SwitchExtractAudio
+                                                        | ValidationFix::SwitchDevAudio => "fmt_fix_audio",
+                                                        ValidationFix::AutoFixCodecs => "fmt_fix_codecs",
+                                                        ValidationFix::EnableMergeReencode => "fmt_fix_reencode",
+                                                        ValidationFix::RemoveInvalidFiles => "fmt_fix_remove",
+                                                    };
+                                                    let fix_btn = egui::Button::new(
+                                                        egui::RichText::new(tr(&lang, fix_key))
+                                                            .strong()
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(accent)
+                                                    .min_size(egui::vec2(140.0, 30.0));
+                                                    if ui.add(fix_btn).clicked() {
+                                                        pending_fix = Some(fix);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                ui.add_space(12.0);
+                            }
+                            if let Some(fix) = pending_fix {
+                                self.apply_validation_fix(fix);
+                            }
+
                             // 3. Execution, Progress & Collapsible Command/Log Drawer
                             card_frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1739,7 +1890,13 @@ impl eframe::App for FFmpegStudioApp {
                                     .min_size(egui::vec2(215.0, 44.0));
 
                                     if ui
-                                        .add_enabled(!self.running && self.ffmpeg_found, start_btn)
+                                        .add_enabled(
+                                            !self.running
+                                                && self.ffmpeg_found
+                                                && !self.items.is_empty()
+                                                && !has_blocking_error,
+                                            start_btn,
+                                        )
                                         .clicked()
                                     {
                                         self.start_jobs();
@@ -2174,11 +2331,23 @@ impl eframe::App for FFmpegStudioApp {
                                                 .strong()
                                                 .size(17.0),
                                             );
+                                            ui.label(
+                                                egui::RichText::new(AUTHOR_AFFILIATION)
+                                                    .strong()
+                                                    .color(accent),
+                                            );
                                             ui.label(LICENSE_LINE);
                                             ui.weak(COPYRIGHT_LINE);
                                         });
                                     });
                                     ui.add_space(12.0);
+                                    ui.hyperlink_to(
+                                        format!(
+                                            "{}: https://{AUTHOR_SCHOOL_DOMAIN}",
+                                            tr(&d_lang, "school_website")
+                                        ),
+                                        AUTHOR_SCHOOL_URL,
+                                    );
                                     ui.hyperlink_to(
                                         format!("Open Source GitHub: https://{AUTHOR_GITHUB}"),
                                         AUTHOR_GITHUB_URL,

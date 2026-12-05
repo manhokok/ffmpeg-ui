@@ -1278,3 +1278,452 @@ pub fn spawn_batch_runner(
     });
     rx
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Image,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationFix {
+    SwitchExtractAudio,
+    SwitchDevAudio,
+    AutoFixCodecs,
+    EnableMergeReencode,
+    RemoveInvalidFiles,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidationIssue {
+    pub severity: ValidationSeverity,
+    pub message: String,
+    pub fix: Option<ValidationFix>,
+}
+
+pub fn detect_media_kind(path: &Path) -> MediaKind {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "m4v" | "ts" | "mts" | "m2ts"
+        | "3gp" | "mpg" | "mpeg" | "ogv" | "vob" | "gif" | "rmvb" | "asf" => MediaKind::Video,
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus" | "wma" | "ac3" | "aiff"
+        | "aif" | "alac" | "amr" | "mka" => MediaKind::Audio,
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "heic" | "heif"
+        | "avif" | "svg" => MediaKind::Image,
+        _ => MediaKind::Unsupported,
+    }
+}
+
+pub fn auto_codecs_for_container(ext: &str) -> (&'static str, &'static str) {
+    match ext {
+        "webm" => ("libvpx-vp9", "libopus"),
+        "avi" => ("libx264", "libmp3lame"),
+        "wmv" => ("wmv2", "wmav2"),
+        "ogv" => ("libtheora", "libvorbis"),
+        _ => ("libx264", "aac"),
+    }
+}
+
+pub fn check_container_codec_compat(
+    container: &str,
+    vcodec: &str,
+    acodec: &str,
+    vi: bool,
+) -> Option<String> {
+    let c = container.to_ascii_lowercase();
+    let vc = vcodec.to_ascii_lowercase();
+    let ac = acodec.to_ascii_lowercase();
+
+    if c == "webm" {
+        if !matches!(vc.as_str(), "copy" | "libvpx-vp9" | "libvpx" | "libsvtav1" | "libaom-av1") {
+            return Some(if vi {
+                format!("Định dạng .WEBM không hỗ trợ codec video \"{vc}\". Chỉ hỗ trợ VP9 (libvpx-vp9) hoặc AV1 (libsvtav1).")
+            } else {
+                format!(".WEBM does not support video codec \"{vc}\". Use VP9 (libvpx-vp9) or AV1 (libsvtav1).")
+            });
+        }
+        if !matches!(ac.as_str(), "none" | "copy" | "libopus" | "libvorbis") {
+            return Some(if vi {
+                format!("Định dạng .WEBM không hỗ trợ codec âm thanh \"{ac}\". Hãy chọn libopus hoặc libvorbis.")
+            } else {
+                format!(".WEBM does not support audio codec \"{ac}\". Use libopus or libvorbis.")
+            });
+        }
+    }
+
+    if matches!(c.as_str(), "mp4" | "m4v" | "3gp") {
+        if matches!(vc.as_str(), "prores_ks" | "wmv2" | "libtheora") {
+            return Some(if vi {
+                format!("Định dạng .{} không tương thích với codec video \"{vc}\". Hãy dùng H.264 / H.265 / AV1.", c.to_uppercase())
+            } else {
+                format!(".{} is incompatible with video codec \"{vc}\". Use H.264, H.265, or AV1.", c.to_uppercase())
+            });
+        }
+        if matches!(ac.as_str(), "wmav2" | "pcm_s16le" | "pcm_s16be" | "libvorbis") {
+            return Some(if vi {
+                format!("Định dạng .{} không hỗ trợ codec âm thanh \"{ac}\". Hãy dùng AAC hoặc MP3.", c.to_uppercase())
+            } else {
+                format!(".{} does not support audio codec \"{ac}\". Use AAC or MP3.", c.to_uppercase())
+            });
+        }
+    }
+
+    if c == "flv"
+        && (matches!(vc.as_str(), "libx265" | "libvpx-vp9" | "libsvtav1" | "prores_ks" | "wmv2")
+            || matches!(ac.as_str(), "libopus" | "flac" | "wmav2"))
+    {
+        return Some(if vi {
+            format!("Định dạng .FLV không hỗ trợ cặp codec ({vc} / {ac}). Hãy dùng H.264 + AAC/MP3.")
+        } else {
+            format!(".FLV does not support ({vc} / {ac}). Use H.264 + AAC/MP3.")
+        });
+    }
+
+    if c == "avi"
+        && (matches!(vc.as_str(), "libsvtav1" | "libvpx-vp9" | "prores_ks")
+            || matches!(ac.as_str(), "libopus" | "flac"))
+    {
+        return Some(if vi {
+            format!("Định dạng .AVI không tương thích với ({vc} / {ac}). Hãy dùng .MKV/.MP4 hoặc H.264 + MP3.")
+        } else {
+            format!(".AVI is incompatible with ({vc} / {ac}). Use .MKV/.MP4 or H.264 + MP3.")
+        });
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_conversion_plan(
+    lang: &str,
+    developer_mode: bool,
+    paths: &[PathBuf],
+    simple_task: SimpleTask,
+    simple_extra: &SimpleExtraOptions,
+    dev_tab_idx: usize, // 0=Video, 1=Audio, 2=Gif, 3=Merge, 4=SubWm, 5=Custom
+    video_opt: &VideoProOptions,
+    audio_opt: &AudioProOptions,
+    merge_opt: &MergeProOptions,
+    sub_opt: &SubWmOptions,
+    custom_args: &str,
+) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if paths.is_empty() {
+        return issues;
+    }
+    let vi = lang == "vi";
+
+    let mut unsupported = 0usize;
+    let mut audio_only = 0usize;
+    let mut images = 0usize;
+    let mut videos = 0usize;
+    for p in paths {
+        match detect_media_kind(p) {
+            MediaKind::Video => videos += 1,
+            MediaKind::Audio => audio_only += 1,
+            MediaKind::Image => images += 1,
+            MediaKind::Unsupported => unsupported += 1,
+        }
+    }
+
+    if unsupported > 0 {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                format!("Có {unsupported} tệp không phải định dạng Video/Âm thanh hợp lệ (không thể chuyển đổi bằng FFmpeg).")
+            } else {
+                format!("{unsupported} file(s) are not supported video/audio formats and cannot be converted by FFmpeg.")
+            },
+            fix: Some(ValidationFix::RemoveInvalidFiles),
+        });
+    }
+
+    let is_simple_video_only = !developer_mode
+        && matches!(
+            simple_task,
+            SimpleTask::VideoMp4
+                | SimpleTask::MakeGif
+                | SimpleTask::CompressChat
+                | SimpleTask::TargetSize
+                | SimpleTask::MuteVideo
+                | SimpleTask::CaptureThumb
+        );
+    let is_dev_video_only = developer_mode && matches!(dev_tab_idx, 0 | 2 | 4);
+    let is_merge = (!developer_mode && simple_task == SimpleTask::MergeVideos)
+        || (developer_mode && dev_tab_idx == 3);
+
+    if (is_simple_video_only || is_dev_video_only) && audio_only > 0 {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                format!("Không thể dùng tác vụ Video cho {audio_only} tệp chỉ có âm thanh (MP3/WAV/FLAC). Hãy chuyển sang chế độ Tách / Đổi âm thanh.")
+            } else {
+                format!("Cannot run a Video task on {audio_only} audio-only file(s). Switch to Audio conversion mode.")
+            },
+            fix: Some(if developer_mode {
+                ValidationFix::SwitchDevAudio
+            } else {
+                ValidationFix::SwitchExtractAudio
+            }),
+        });
+    }
+
+    if images > 0 && !(developer_mode && dev_tab_idx == 5) {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                format!("Có {images} tệp ảnh tĩnh trong danh sách — không thể chuyển đổi như video/âm thanh. Hãy xóa khỏi hàng đợi.")
+            } else {
+                format!("{images} static image file(s) cannot be converted as video/audio timelines. Remove them from the queue.")
+            },
+            fix: Some(ValidationFix::RemoveInvalidFiles),
+        });
+    }
+
+    if developer_mode && dev_tab_idx == 0 {
+        if let Some(reason) = check_container_codec_compat(
+            &video_opt.format,
+            &video_opt.vcodec,
+            &video_opt.acodec,
+            vi,
+        ) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: reason,
+                fix: Some(ValidationFix::AutoFixCodecs),
+            });
+        }
+    }
+
+    if is_merge {
+        if paths.len() < 2 {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Chức năng Ghép file yêu cầu ít nhất 2 tệp trong danh sách.".into()
+                } else {
+                    "Merge requires at least 2 files in the queue.".into()
+                },
+                fix: None,
+            });
+        } else {
+            let merge_ext = if developer_mode {
+                merge_opt.format.as_str()
+            } else {
+                "mp4"
+            };
+            let audio_merge = matches!(merge_ext, "mp3" | "m4a" | "wav" | "flac");
+            if !audio_merge && audio_only > 0 && videos > 0 {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    message: if vi {
+                        "Không thể ghép lẫn tệp Video và tệp chỉ có Âm thanh cùng lúc.".into()
+                    } else {
+                        "Cannot merge Video files and Audio-only files together.".into()
+                    },
+                    fix: None,
+                });
+            } else if !audio_merge && videos == 0 && audio_only >= 2 {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    message: if vi {
+                        "Định dạng xuất ghép đang là Video (.MP4) nhưng đầu vào toàn là Âm thanh. Hãy chọn định dạng .mp3/.m4a/.wav trong Developer Mode → Ghép file.".into()
+                    } else {
+                        "Merge output is Video (.MP4) while all inputs are audio-only. Choose .mp3/.m4a/.wav in Developer Mode → Merge.".into()
+                    },
+                    fix: None,
+                });
+            } else if !developer_mode || !merge_opt.reencode {
+                let mut exts: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                    })
+                    .collect();
+                exts.sort();
+                exts.dedup();
+                if exts.len() > 1 {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Warning,
+                        message: if vi {
+                            "Các tệp ghép có nhiều định dạng khác nhau — chế độ Copy nhanh có thể lỗi, nên bật Encode lại.".into()
+                        } else {
+                            "Files to merge have mixed extensions — Fast Copy may fail; Re-encode mode is recommended.".into()
+                        },
+                        fix: if developer_mode {
+                            Some(ValidationFix::EnableMergeReencode)
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // Trim checks
+    let check_trim = |start_s: &str, end_s: &str| -> Option<String> {
+        let s_empty = start_s.trim().is_empty();
+        let e_empty = end_s.trim().is_empty();
+        let st = if s_empty {
+            Some(0.0)
+        } else {
+            parse_time_seconds(start_s)
+        };
+        let en = if e_empty {
+            Some(0.0)
+        } else {
+            parse_time_seconds(end_s)
+        };
+        if st.is_none() || en.is_none() {
+            return Some(if vi {
+                "Sai định dạng thời gian cắt (dùng HH:MM:SS hoặc số giây).".into()
+            } else {
+                "Invalid trim timestamp format (use HH:MM:SS or seconds).".into()
+            });
+        }
+        if !e_empty && en.unwrap() <= st.unwrap() {
+            return Some(if vi {
+                "Thời điểm kết thúc phải lớn hơn thời điểm bắt đầu.".into()
+            } else {
+                "Trim End time must be greater than Start time.".into()
+            });
+        }
+        None
+    };
+
+    if !developer_mode
+        && !matches!(
+            simple_task,
+            SimpleTask::MergeVideos | SimpleTask::CaptureThumb
+        )
+    {
+        if let Some(msg) = check_trim(&simple_extra.trim_start, &simple_extra.trim_end) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: msg,
+                fix: None,
+            });
+        }
+    }
+
+    if developer_mode && dev_tab_idx == 1 {
+        if let Some(msg) = check_trim(&audio_opt.trim_start, &audio_opt.trim_end) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: msg,
+                fix: None,
+            });
+        }
+    }
+
+    if developer_mode && dev_tab_idx == 4 && sub_opt.sub_mode == 0 && !sub_opt.img_enabled && !sub_opt.txt_enabled {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                "Chưa bật phụ đề, logo ảnh hoặc watermark chữ nào.".into()
+            } else {
+                "Enable at least one subtitle or watermark option.".into()
+            },
+            fix: None,
+        });
+    }
+
+    if developer_mode && dev_tab_idx == 5 {
+        let t = custom_args.trim();
+        if t.is_empty() || !t.contains("{in}") || !t.contains("{out}") {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Lệnh Custom CLI phải chứa cả biến {in} và {out}.".into()
+                } else {
+                    "Custom CLI template must contain both {in} and {out} placeholders.".into()
+                },
+                fix: None,
+            });
+        }
+    }
+
+    issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_media_kinds() {
+        assert_eq!(detect_media_kind(Path::new("clip.MP4")), MediaKind::Video);
+        assert_eq!(detect_media_kind(Path::new("track.mp3")), MediaKind::Audio);
+        assert_eq!(detect_media_kind(Path::new("banner.png")), MediaKind::Image);
+        assert_eq!(detect_media_kind(Path::new("doc.pdf")), MediaKind::Unsupported);
+    }
+
+    #[test]
+    fn detects_webm_h264_mismatch() {
+        assert!(check_container_codec_compat("webm", "libx264", "libopus", true).is_some());
+        assert!(check_container_codec_compat("webm", "libvpx-vp9", "libopus", true).is_none());
+    }
+
+    #[test]
+    fn blocks_audio_in_video_task_and_unsupported_files() {
+        let extra = SimpleExtraOptions::default();
+        let v = VideoProOptions::default();
+        let a = AudioProOptions::default();
+        let m = MergeProOptions::default();
+        let s = SubWmOptions::default();
+
+        let issues = validate_conversion_plan(
+            "vi",
+            false,
+            &[PathBuf::from("song.mp3")],
+            SimpleTask::CompressChat,
+            &extra,
+            0,
+            &v,
+            &a,
+            &m,
+            &s,
+            "",
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, ValidationSeverity::Error);
+        assert_eq!(issues[0].fix, Some(ValidationFix::SwitchExtractAudio));
+
+        let pdf_issues = validate_conversion_plan(
+            "vi",
+            false,
+            &[PathBuf::from("notes.pdf")],
+            SimpleTask::VideoMp4,
+            &extra,
+            0,
+            &v,
+            &a,
+            &m,
+            &s,
+            "",
+        );
+        assert_eq!(pdf_issues[0].fix, Some(ValidationFix::RemoveInvalidFiles));
+    }
+
+    #[test]
+    fn target_bitrate_calculation_is_bounded() {
+        let kbps = calculate_target_video_bitrate_kbps(8, 60.0, 96);
+        assert!(kbps > 900 && kbps < 1050);
+        assert_eq!(calculate_target_video_bitrate_kbps(1, 3600.0, 128), 150);
+    }
+}
