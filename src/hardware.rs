@@ -1,0 +1,741 @@
+use crate::config::{self, RuntimeMode};
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use sysinfo::System;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuAccel {
+    Cpu = 0,
+    Nvenc = 1,
+    Qsv = 2,
+    Amf = 3,
+}
+
+impl GpuAccel {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuAccel::Cpu => "CPU (Software)",
+            GpuAccel::Nvenc => "NVIDIA NVENC",
+            GpuAccel::Qsv => "Intel QuickSync (QSV)",
+            GpuAccel::Amf => "AMD AMF",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HardwareInfo {
+    pub cpu_brand: String,
+    pub logical_cores: usize,
+    pub auto_gpu: GpuAccel,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub duration_sec: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub vcodec: String,
+    pub acodec: String,
+    pub bitrate_kbps: Option<u64>,
+}
+
+impl MediaInfo {
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            parts.push(format!("{w}×{h}"));
+        }
+        if let Some(dur) = self.duration_sec {
+            let secs = dur.round() as u64;
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let s = secs % 60;
+            if h > 0 {
+                parts.push(format!("{h}:{m:02}:{s:02}"));
+            } else {
+                parts.push(format!("{m:02}:{s:02}"));
+            }
+        }
+        if !self.vcodec.is_empty() {
+            parts.push(self.vcodec.to_uppercase());
+        } else if !self.acodec.is_empty() {
+            parts.push(self.acodec.to_uppercase());
+        }
+        if let Some(br) = self.bitrate_kbps {
+            if br > 0 {
+                parts.push(format!("{br} kbps"));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub ffmpeg_path: Option<PathBuf>,
+    pub ffmpeg_version: Option<String>,
+    pub auto_gpu: GpuAccel,
+}
+
+#[derive(Debug, Clone)]
+pub enum InstallEvent {
+    Status { message: String, progress: f32 },
+    Finished {
+        ok: bool,
+        path: Option<PathBuf>,
+        message: String,
+    },
+}
+
+fn bin_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+fn check_candidate_path(p: &Path, exe_name: &str) -> Option<PathBuf> {
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    if p.is_dir() {
+        for sub in [exe_name, &format!("bin/{exe_name}")] {
+            let c = p.join(sub);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn scan_dir_for_bin(dir: &Path, exe_name: &str, max_depth: usize) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let direct = dir.join(exe_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let direct_bin = dir.join("bin").join(exe_name);
+    if direct_bin.is_file() {
+        return Some(direct_bin);
+    }
+    if max_depth == 0 {
+        return None;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = scan_dir_for_bin(&p, exe_name, max_depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_registry_paths() -> Vec<String> {
+    let mut dirs = Vec::new();
+    for key in [
+        r"HKCU\Environment",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ] {
+        let mut cmd = Command::new("reg");
+        cmd.args(["query", key, "/v", "Path"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(pos) = line.find("REG_") {
+                        let rest = &line[pos..];
+                        // Skip REG_SZ or REG_EXPAND_SZ token
+                        if let Some(val) = rest.split_whitespace().skip(1).next() {
+                            let val_start = rest.find(val).unwrap_or(0);
+                            let raw_path = rest[val_start..].trim();
+                            for part in raw_path.split(';') {
+                                let clean = part.trim().trim_matches('"');
+                                if !clean.is_empty() {
+                                    dirs.push(expand_win_env(clean));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn expand_win_env(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for var in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "SystemRoot",
+    ] {
+        let token = format!("%{var}%");
+        if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+            if let Ok(val) = std::env::var(var) {
+                // Case-insensitive replace
+                let lower = out.to_ascii_lowercase();
+                let tok_lower = token.to_ascii_lowercase();
+                if let Some(idx) = lower.find(&tok_lower) {
+                    out.replace_range(idx..idx + token.len(), &val);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Deeply discovers `ffmpeg.exe` (or `ffmpeg` on Unix) across saved config, app portable folders,
+/// managed auto-install directory, PATH, `where.exe`, live Windows Registry PATH, WinGet, Scoop,
+/// Chocolatey, and standard Windows install folders.
+pub fn find_ffmpeg(preferred: &str, mode: RuntimeMode) -> Option<PathBuf> {
+    let exe_name = bin_name("ffmpeg");
+
+    // 1. Saved user preference (supports either full file path OR parent folder)
+    if !preferred.trim().is_empty() {
+        let p = PathBuf::from(preferred.trim().trim_matches('"'));
+        if let Some(found) = check_candidate_path(&p, &exe_name) {
+            return Some(found);
+        }
+    }
+
+    // 2. Managed app directory (where 1-Click Auto-Install puts ffmpeg.exe)
+    let managed = config::managed_ffmpeg_dir(mode);
+    if let Some(found) = scan_dir_for_bin(&managed, &exe_name, 2) {
+        return Some(found);
+    }
+
+    // 3. Alongside the current executable (Portable & Installed bundles)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in [
+                exe_name.as_str(),
+                "bin/ffmpeg.exe",
+                "ffmpeg/bin/ffmpeg.exe",
+                "data/ffmpeg/bin/ffmpeg.exe",
+                "data/ffmpeg/ffmpeg.exe",
+                "ffmpeg",
+                "bin/ffmpeg",
+            ] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Some(found) = scan_dir_for_bin(&dir.join("ffmpeg"), &exe_name, 2) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 4. Current process PATH
+    if let Ok(path_var) = std::env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path_var.split(sep) {
+            let clean = dir.trim().trim_matches('"');
+            if clean.is_empty() {
+                continue;
+            }
+            let cand = Path::new(clean).join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // 5. Windows-specific deep discovery (where.exe, live Registry PATH, WinGet, Scoop, Choco, standard drives)
+    #[cfg(windows)]
+    {
+        // 5a. where.exe ffmpeg
+        let mut where_cmd = Command::new("where.exe");
+        where_cmd.arg("ffmpeg");
+        where_cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = where_cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let cand = PathBuf::from(line.trim());
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+
+        // 5b. Live Windows Registry PATH (catches newly installed FFmpeg without reboot!)
+        for reg_dir in query_windows_registry_paths() {
+            let cand = Path::new(&reg_dir).join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+
+        // 5c. WinGet Links & Packages (Gyan.FFmpeg / BtbN.FFmpeg)
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let winget_link = Path::new(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe");
+            if winget_link.is_file() {
+                return Some(winget_link);
+            }
+
+            let winget_pkgs = Path::new(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains("ffmpeg") {
+                        if let Some(found) = scan_dir_for_bin(&entry.path(), "ffmpeg.exe", 3) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+
+            // Installed edition managed folder even if running portable (and vice-versa)
+            let app_managed = Path::new(&local_app)
+                .join("ManhLuu")
+                .join("FFmpegStudio")
+                .join("ffmpeg");
+            if let Some(found) = scan_dir_for_bin(&app_managed, "ffmpeg.exe", 2) {
+                return Some(found);
+            }
+        }
+
+        // 5d. Scoop & UserProfile locations
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            for rel in [
+                r"scoop\shims\ffmpeg.exe",
+                r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe",
+                r"ffmpeg\bin\ffmpeg.exe",
+                r"Downloads\ffmpeg\bin\ffmpeg.exe",
+            ] {
+                let cand = Path::new(&profile).join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+
+        // 5e. Common manual Windows install locations
+        for dir in [
+            r"C:\ffmpeg\bin",
+            r"C:\ffmpeg",
+            r"C:\Program Files\ffmpeg\bin",
+            r"C:\Program Files\FFmpeg\bin",
+            r"C:\Program Files (x86)\ffmpeg\bin",
+            r"C:\ProgramData\chocolatey\bin",
+            r"D:\ffmpeg\bin",
+            r"E:\ffmpeg\bin",
+        ] {
+            let cand = Path::new(dir).join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn find_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
+    let probe_name = bin_name("ffprobe");
+    if let Some(parent) = ffmpeg.parent() {
+        let sib = parent.join(&probe_name);
+        if sib.is_file() {
+            return Some(sib);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for dir in path_var.split(sep) {
+            let cand = Path::new(dir.trim().trim_matches('"')).join(&probe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn probe_ffmpeg_version(ffmpeg: &Path) -> Option<String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-version");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().next().map(|s| s.trim().to_string())
+}
+
+pub fn probe_media_info(ffmpeg: Option<&Path>, file: &Path) -> Option<MediaInfo> {
+    let ff = ffmpeg?;
+    // Prefer ffprobe JSON when available
+    if let Some(probe) = find_ffprobe(ff) {
+        let mut cmd = Command::new(probe);
+        cmd.args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(file);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    let duration_sec = v["format"]["duration"]
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok());
+                    let bitrate_kbps = v["format"]["bit_rate"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|b| b / 1000);
+
+                    let mut width = None;
+                    let mut height = None;
+                    let mut vcodec = String::new();
+                    let mut acodec = String::new();
+
+                    if let Some(streams) = v["streams"].as_array() {
+                        for st in streams {
+                            let ctype = st["codec_type"].as_str().unwrap_or("");
+                            if ctype == "video" && vcodec.is_empty() {
+                                vcodec = st["codec_name"].as_str().unwrap_or("").to_string();
+                                width = st["width"].as_u64().map(|x| x as u32);
+                                height = st["height"].as_u64().map(|x| x as u32);
+                            } else if ctype == "audio" && acodec.is_empty() {
+                                acodec = st["codec_name"].as_str().unwrap_or("").to_string();
+                            }
+                        }
+                    }
+
+                    return Some(MediaInfo {
+                        duration_sec,
+                        width,
+                        height,
+                        vcodec,
+                        acodec,
+                        bitrate_kbps,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback: parse `ffmpeg -hide_banner -i <file>` stderr
+    let mut cmd = Command::new(ff);
+    cmd.args(["-hide_banner", "-i"]).arg(file);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let re_dur = Regex::new(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)").ok()?;
+    let re_res = Regex::new(r"Video:\s*([a-zA-Z0-9_]+).*?,\s*(\d{2,5})x(\d{2,5})").ok()?;
+    let re_aud = Regex::new(r"Audio:\s*([a-zA-Z0-9_]+)").ok()?;
+    let re_br = Regex::new(r"bitrate:\s*(\d+)\s*kb/s").ok()?;
+
+    let duration_sec = re_dur.captures(&stderr).map(|c| {
+        let h: f64 = c[1].parse().unwrap_or(0.0);
+        let m: f64 = c[2].parse().unwrap_or(0.0);
+        let s: f64 = c[3].parse().unwrap_or(0.0);
+        h * 3600.0 + m * 60.0 + s
+    });
+    let (vcodec, width, height) = if let Some(c) = re_res.captures(&stderr) {
+        (
+            c[1].to_string(),
+            c[2].parse::<u32>().ok(),
+            c[3].parse::<u32>().ok(),
+        )
+    } else {
+        (String::new(), None, None)
+    };
+    let acodec = re_aud
+        .captures(&stderr)
+        .map(|c| c[1].to_string())
+        .unwrap_or_default();
+    let bitrate_kbps = re_br
+        .captures(&stderr)
+        .and_then(|c| c[1].parse::<u64>().ok());
+
+    Some(MediaInfo {
+        duration_sec,
+        width,
+        height,
+        vcodec,
+        acodec,
+        bitrate_kbps,
+    })
+}
+
+pub fn detect_cpu_fast() -> HardwareInfo {
+    let mut sys = System::new_all();
+    sys.refresh_cpu_all();
+    let cpu_brand = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+    let logical_cores = sys.cpus().len().max(1);
+    HardwareInfo {
+        cpu_brand,
+        logical_cores,
+        auto_gpu: GpuAccel::Cpu,
+    }
+}
+
+pub fn detect_gpu_with_ffmpeg(ff: &Path) -> GpuAccel {
+    for (gpu, enc) in [
+        (GpuAccel::Nvenc, "h264_nvenc"),
+        (GpuAccel::Amf, "h264_amf"),
+        (GpuAccel::Qsv, "h264_qsv"),
+    ] {
+        let mut cmd = Command::new(ff);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:d=0.1",
+            "-c:v",
+            enc,
+            "-f",
+            "null",
+            "-",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(status) = cmd.status() {
+            if status.success() {
+                return gpu;
+            }
+        }
+    }
+    GpuAccel::Cpu
+}
+
+/// Runs deep FFmpeg discovery + version probe + GPU encoder probe on a background thread
+/// so the UI opens instantly with zero startup stutter.
+pub fn spawn_hardware_probe(preferred: String, mode: RuntimeMode) -> mpsc::Receiver<ProbeResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let ffmpeg_path = find_ffmpeg(&preferred, mode);
+        let ffmpeg_version = ffmpeg_path.as_deref().and_then(probe_ffmpeg_version);
+        let auto_gpu = ffmpeg_path
+            .as_deref()
+            .map(detect_gpu_with_ffmpeg)
+            .unwrap_or(GpuAccel::Cpu);
+        let _ = tx.send(ProbeResult {
+            ffmpeg_path,
+            ffmpeg_version,
+            auto_gpu,
+        });
+    });
+    rx
+}
+
+/// 1-Click Background FFmpeg Auto-Installer:
+/// Downloads official Windows FFmpeg Essentials (gyan.dev with BtbN fallback) into the user-writable
+/// managed app folder (no admin rights needed), extracts `ffmpeg.exe` & `ffprobe.exe`, or falls back
+/// to `winget install Gyan.FFmpeg`.
+pub fn spawn_ffmpeg_installer(mode: RuntimeMode) -> mpsc::Receiver<InstallEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let target_dir = config::managed_ffmpeg_dir(mode);
+        let bin_dir = target_dir.join("bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+
+        #[cfg(windows)]
+        {
+            let _ = tx.send(InstallEvent::Status {
+                message: "Downloading official FFmpeg Windows build (gyan.dev)...".to_string(),
+                progress: 0.18,
+            });
+
+            let zip_path = target_dir.join("ffmpeg_download.zip");
+            let extract_dir = target_dir.join("extracted");
+            let _ = std::fs::remove_file(&zip_path);
+            let _ = std::fs::remove_dir_all(&extract_dir);
+
+            let ps_script = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
+$zip = '{}'
+$ext = '{}'
+$bin = '{}'
+$urls = @(
+  'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip',
+  'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
+)
+$downloaded = $false
+foreach ($u in $urls) {{
+  try {{
+    Invoke-WebRequest -Uri $u -OutFile $zip -UseBasicParsing -TimeoutSec 300
+    if ((Test-Path $zip) -and ((Get-Item $zip).Length -gt 10000000)) {{
+      $downloaded = $true
+      break
+    }}
+  }} catch {{
+    continue
+  }}
+}}
+if (-not $downloaded) {{ exit 10 }}
+Expand-Archive -Path $zip -DestinationPath $ext -Force
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
+$ff = Get-ChildItem -Path $ext -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1
+if (-not $ff) {{ exit 11 }}
+Copy-Item -Path $ff.FullName -Destination (Join-Path $bin 'ffmpeg.exe') -Force
+$fp = Get-ChildItem -Path $ext -Filter 'ffprobe.exe' -Recurse | Select-Object -First 1
+if ($fp) {{ Copy-Item -Path $fp.FullName -Destination (Join-Path $bin 'ffprobe.exe') -Force }}
+Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $ext -Recurse -Force -ErrorAction SilentlyContinue
+exit 0
+"#,
+                zip_path.to_string_lossy().replace('\'', "''"),
+                extract_dir.to_string_lossy().replace('\'', "''"),
+                bin_dir.to_string_lossy().replace('\'', "''"),
+            );
+
+            let mut ps = Command::new("powershell.exe");
+            ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script]);
+            ps.creation_flags(CREATE_NO_WINDOW);
+
+            let _ = tx.send(InstallEvent::Status {
+                message: "Downloading & extracting FFmpeg (~85 MB, please wait 20–60s)...".to_string(),
+                progress: 0.45,
+            });
+
+            if let Ok(out) = ps.output() {
+                if out.status.success() {
+                    let installed_exe = bin_dir.join("ffmpeg.exe");
+                    if installed_exe.is_file() {
+                        let _ = tx.send(InstallEvent::Finished {
+                            ok: true,
+                            path: Some(installed_exe),
+                            message: "FFmpeg installed successfully!".to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+
+            // Fallback: try winget
+            let _ = tx.send(InstallEvent::Status {
+                message: "Direct download unavailable — trying Windows winget (Gyan.FFmpeg)...".to_string(),
+                progress: 0.72,
+            });
+
+            let mut wg = Command::new("winget");
+            wg.args([
+                "install",
+                "-e",
+                "--id",
+                "Gyan.FFmpeg",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+            ]);
+            wg.creation_flags(CREATE_NO_WINDOW);
+
+            if let Ok(out) = wg.output() {
+                if out.status.success() {
+                    if let Some(found) = find_ffmpeg("", mode) {
+                        let _ = tx.send(InstallEvent::Finished {
+                            ok: true,
+                            path: Some(found),
+                            message: "FFmpeg installed via winget!".to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx.send(InstallEvent::Finished {
+                ok: false,
+                path: None,
+                message: "Auto-install failed (check internet or firewall). Click Manual Download to get ffmpeg.exe.".to_string(),
+            });
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Some(found) = find_ffmpeg("", mode) {
+                let _ = tx.send(InstallEvent::Finished {
+                    ok: true,
+                    path: Some(found),
+                    message: "FFmpeg detected on system!".to_string(),
+                });
+            } else {
+                let _ = tx.send(InstallEvent::Finished {
+                    ok: false,
+                    path: None,
+                    message: "Install FFmpeg via apt/brew/pacman or click Manual Download.".to_string(),
+                });
+            }
+        }
+    });
+    rx
+}
+
+pub fn play_done_sound() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "[System.Media.SystemSounds]::Asterisk.Play()",
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+}
+
+pub fn schedule_shutdown() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("shutdown");
+        cmd.args(["/s", "/t", "60"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+}
