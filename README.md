@@ -73,3 +73,24 @@ Requires the [Rust Toolchain](https://www.rust-lang.org/tools/install) (`rustc` 
 git clone [https://github.com/manhokok/ffmpeg-ui.git](https://github.com/manhokok/ffmpeg-ui.git)
 cd ffmpeg-ui
 cargo build --release
+```
+
+## 👤 Author & Support
+
+<div align="center">
+  <img src="assets/lic-logo.png" alt="Ly Thai To College (LIC) Logo" width="280" />
+  <br />
+  <br />
+  <img src="https://img.shields.io/badge/Student%20at-Ly%20Thai%20To%20College%20(LIC)-0B1D3A?style=for-the-badge&logo=academia&logoColor=D4AF37" alt="Ly Thai To College - LIC" />
+  <p>
+    Created and maintained with passion by <b>ManhLuu</b> — Information Technology student at <b>Ly Thai To College (Trường Cao đẳng Lý Thái Tổ - LIC)</b>.
+    <br />
+    <i>If FFmpeg Studio saves you time, consider giving this repo a ⭐ <b>Star</b> or supporting ongoing development!</i>
+  </p>
+</div>
+
+- **GitHub:** [https://github.com/manhokok](https://github.com/manhokok)
+- **Repository:** [https://github.com/manhokok/ffmpeg-ui](https://github.com/manhokok/ffmpeg-ui)
+- **Email:** [yanagifumimitsu@gmail.com](mailto:yanagifumimitsu@gmail.com)
+- **Telegram:** [@FumiMitsu](https://t.me/FumiMitsu)
+- **Support via PayPal:** [@yanagifumimitsu](https://paypal.me/yanagifumimitsu)
