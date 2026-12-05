@@ -69,7 +69,7 @@ Download the latest release from the [Releases](https://github.com/manhokok/ffmp
 
 Requires the [Rust Toolchain](https://www.rust-lang.org/tools/install) (`rustc` & `cargo`):
 
-```bash
+```
 git clone [https://github.com/manhokok/ffmpeg-ui.git](https://github.com/manhokok/ffmpeg-ui.git)
 cd ffmpeg-ui
 cargo build --release
