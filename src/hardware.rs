@@ -40,12 +40,27 @@ pub struct HardwareInfo {
 
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
+    pub container_format: String,
     pub duration_sec: Option<f64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub fps: String,
+    pub pix_fmt: String,
     pub vcodec: String,
     pub acodec: String,
     pub bitrate_kbps: Option<u64>,
+    pub audio_bitrate_kbps: Option<u64>,
+    pub sample_rate_hz: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub checked: bool,
+    pub update_available: bool,
+    pub latest_version: String,
+    pub release_url: String,
+    pub message: String,
 }
 
 impl MediaInfo {
@@ -88,6 +103,7 @@ pub struct ProbeResult {
 
 #[derive(Debug, Clone)]
 pub enum InstallEvent {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Status { message: String, progress: f32 },
     Finished {
         ok: bool,
@@ -164,7 +180,7 @@ fn query_windows_registry_paths() -> Vec<String> {
                     if let Some(pos) = line.find("REG_") {
                         let rest = &line[pos..];
                         // Skip REG_SZ or REG_EXPAND_SZ token
-                        if let Some(val) = rest.split_whitespace().skip(1).next() {
+                        if let Some(val) = rest.split_whitespace().nth(1) {
                             let val_start = rest.find(val).unwrap_or(0);
                             let raw_path = rest[val_start..].trim();
                             for part in raw_path.split(';') {
@@ -185,25 +201,31 @@ fn query_windows_registry_paths() -> Vec<String> {
 #[cfg(windows)]
 fn expand_win_env(raw: &str) -> String {
     let mut out = raw.to_string();
-    for var in [
-        "LOCALAPPDATA",
-        "APPDATA",
-        "USERPROFILE",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-        "SystemRoot",
-    ] {
-        let token = format!("%{var}%");
-        if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+    for _pass in 0..4 {
+        let mut changed = false;
+        for var in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "SystemRoot",
+        ] {
+            let token = format!("%{var}%");
+            let tok_lower = token.to_ascii_lowercase();
             if let Ok(val) = std::env::var(var) {
-                // Case-insensitive replace
-                let lower = out.to_ascii_lowercase();
-                let tok_lower = token.to_ascii_lowercase();
-                if let Some(idx) = lower.find(&tok_lower) {
+                while let Some(idx) = out.to_ascii_lowercase().find(&tok_lower) {
                     out.replace_range(idx..idx + token.len(), &val);
+                    changed = true;
+                    if out.len() > 4096 {
+                        return out;
+                    }
                 }
             }
+        }
+        if !changed {
+            break;
         }
     }
     out
@@ -419,6 +441,11 @@ pub fn probe_media_info(ffmpeg: Option<&Path>, file: &Path) -> Option<MediaInfo>
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    let container_format = v["format"]["format_long_name"]
+                        .as_str()
+                        .or_else(|| v["format"]["format_name"].as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let duration_sec = v["format"]["duration"]
                         .as_str()
                         .and_then(|s| s.parse::<f64>().ok());
@@ -430,7 +457,12 @@ pub fn probe_media_info(ffmpeg: Option<&Path>, file: &Path) -> Option<MediaInfo>
                     let mut width = None;
                     let mut height = None;
                     let mut vcodec = String::new();
+                    let mut fps = String::new();
+                    let mut pix_fmt = String::new();
                     let mut acodec = String::new();
+                    let mut audio_bitrate_kbps = None;
+                    let mut sample_rate_hz = None;
+                    let mut channels = None;
 
                     if let Some(streams) = v["streams"].as_array() {
                         for st in streams {
@@ -439,19 +471,44 @@ pub fn probe_media_info(ffmpeg: Option<&Path>, file: &Path) -> Option<MediaInfo>
                                 vcodec = st["codec_name"].as_str().unwrap_or("").to_string();
                                 width = st["width"].as_u64().map(|x| x as u32);
                                 height = st["height"].as_u64().map(|x| x as u32);
+                                pix_fmt = st["pix_fmt"].as_str().unwrap_or("").to_string();
+                                if let Some(fr) = st["avg_frame_rate"].as_str().or_else(|| st["r_frame_rate"].as_str()) {
+                                    let parts: Vec<&str> = fr.split('/').collect();
+                                    if parts.len() == 2 {
+                                        if let (Ok(n), Ok(d)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                                            if d > 0.0 && n > 0.0 {
+                                                fps = format!("{:.2} fps", n / d);
+                                            }
+                                        }
+                                    }
+                                }
                             } else if ctype == "audio" && acodec.is_empty() {
                                 acodec = st["codec_name"].as_str().unwrap_or("").to_string();
+                                audio_bitrate_kbps = st["bit_rate"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .map(|b| b / 1000);
+                                sample_rate_hz = st["sample_rate"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<u32>().ok());
+                                channels = st["channels"].as_u64().map(|x| x as u32);
                             }
                         }
                     }
 
                     return Some(MediaInfo {
+                        container_format,
                         duration_sec,
                         width,
                         height,
+                        fps,
+                        pix_fmt,
                         vcodec,
                         acodec,
                         bitrate_kbps,
+                        audio_bitrate_kbps,
+                        sample_rate_hz,
+                        channels,
                     });
                 }
             }
@@ -495,12 +552,22 @@ pub fn probe_media_info(ffmpeg: Option<&Path>, file: &Path) -> Option<MediaInfo>
         .and_then(|c| c[1].parse::<u64>().ok());
 
     Some(MediaInfo {
+        container_format: file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_uppercase(),
         duration_sec,
         width,
         height,
+        fps: String::new(),
+        pix_fmt: String::new(),
         vcodec,
         acodec,
         bitrate_kbps,
+        audio_bitrate_kbps: None,
+        sample_rate_hz: None,
+        channels: None,
     })
 }
 
@@ -738,4 +805,103 @@ pub fn schedule_shutdown() {
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.spawn();
     }
+}
+
+fn compare_semver(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let a = parse(latest);
+    let b = parse(current);
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+/// Checks GitHub Releases (`github.com/manhokok/ffmpeg-ui`) on a background thread
+/// without blocking startup or requiring extra TLS crates.
+pub fn spawn_update_checker() -> mpsc::Receiver<UpdateCheckResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let current = config::APP_VERSION;
+        let fallback_url = format!("{}/releases", config::AUTHOR_GITHUB_REPO_URL);
+
+        #[cfg(windows)]
+        let raw_json = {
+            let mut ps = Command::new("powershell.exe");
+            let script = format!(
+                "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $r = Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='FFmpeg-Studio-ManhLuu'}} -TimeoutSec 8; $r | ConvertTo-Json -Depth 3 -Compress",
+                config::GITHUB_RELEASES_API
+            );
+            ps.args(["-NoProfile", "-Command", &script]);
+            ps.creation_flags(CREATE_NO_WINDOW);
+            ps.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+
+        #[cfg(not(windows))]
+        let raw_json = {
+            Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "8",
+                    "-H",
+                    "User-Agent: FFmpeg-Studio-ManhLuu",
+                    config::GITHUB_RELEASES_API,
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+
+        if let Some(body) = raw_json {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                let tag = v["tag_name"]
+                    .as_str()
+                    .unwrap_or(current)
+                    .trim_start_matches(['v', 'V'])
+                    .to_string();
+                let url = v["html_url"]
+                    .as_str()
+                    .unwrap_or(&fallback_url)
+                    .to_string();
+                let avail = compare_semver(&tag, current);
+                let _ = tx.send(UpdateCheckResult {
+                    checked: true,
+                    update_available: avail,
+                    latest_version: tag.clone(),
+                    release_url: url,
+                    message: if avail {
+                        format!("Có bản mới v{tag} trên GitHub Releases!")
+                    } else {
+                        format!("Bạn đang dùng bản mới nhất v{current}.")
+                    },
+                });
+                return;
+            }
+        }
+
+        let _ = tx.send(UpdateCheckResult {
+            checked: true,
+            update_available: false,
+            latest_version: current.to_string(),
+            release_url: fallback_url,
+            message: format!("Đang chạy bản mới nhất v{current} (GitHub Releases chưa phát hành mới hơn)."),
+        });
+    });
+    rx
 }

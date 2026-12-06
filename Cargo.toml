@@ -1,10 +1,10 @@
 [package]
 name = "ffmpeg-studio-manhluu"
-version = "2.3.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["ManhLuu <yanagifumimitsu@gmail.com>"]
-description = "FFmpeg Studio — 100% Open Source Native Rust Video, Audio & GIF Converter by ManhLuu"
-repository = "https://github.com/manhokok"
+description = "FFmpeg Studio v3.0.0 — 100% Open Source Native Rust NLE Media Studio by ManhLuu"
+repository = "https://github.com/manhokok/ffmpeg-ui"
 license = "MIT"
 build = "build.rs"
 
@@ -24,6 +24,9 @@ sysinfo = "0.32"
 regex = "1.11"
 open = "5.3"
 uuid = { version = "1.11", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Media_Audio", "Win32_Foundation"] }
 
 [build-dependencies]
 winres = "0.1"

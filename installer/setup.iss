@@ -6,9 +6,9 @@
 ; =====================================================================
 
 #define MyAppName "FFmpeg Studio"
-#define MyAppVersion "2.3.0"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "ManhLuu (06UDPM1 — lic.edu.vn)"
-#define MyAppURL "https://github.com/manhokok"
+#define MyAppURL "https://github.com/manhokok/ffmpeg-ui"
 #define MyAppSchoolURL "https://lic.edu.vn"
 #define MyAppExeName "FFmpegStudio.exe"
 
@@ -40,7 +40,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Tao bieu tuong ngoai man hinh Desktop"; GroupDescription: "Tuy chon bo sung:"
-Name: "contextmenu"; Description: "Them 'Chuyen doi bang FFmpeg Studio' vao menu chuot phai Windows"; GroupDescription: "Tuy chon bo sung:"
+Name: "contextmenu"; Description: "Them 'Mo nhanh bang FFmpeg Studio (ManhLuu)' vao menu chuot phai Windows"; GroupDescription: "Tuy chon bo sung:"
 
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,7 +53,7 @@ Name: "{group}\Go cai dat {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: ""; ValueData: "Chuyen doi bang FFmpeg Studio (ManhLuu)"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: ""; ValueData: "Mo nhanh bang FFmpeg Studio (ManhLuu)"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\FFmpegStudioManhLuu\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 

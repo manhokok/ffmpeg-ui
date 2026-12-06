@@ -576,6 +576,184 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         ("es", "school_website") => "Sitio web Colegio Ly Thai To",
         (_, "school_website") => "Trang chủ Trường Cao đẳng Lý Thái Tổ",
 
+        // Aliases & additional UI keys (Quality, Settings, Render Bar, Queue)
+        ("en", "quality") => "Output Quality",
+        ("zh", "quality") => "输出质量",
+        ("ja", "quality") => "出力品質",
+        ("ko", "quality") => "출력 품질",
+        ("es", "quality") => "Calidad de salida",
+        (_, "quality") => "Mức chất lượng đầu ra",
+
+        ("en", "q_light") => "Smallest",
+        ("zh", "q_light") => "最小体积",
+        ("ja", "q_light") => "最軽量",
+        ("ko", "q_light") => "최소 용량",
+        ("es", "q_light") => "Más ligero",
+        (_, "q_light") => "Nhẹ nhất",
+
+        ("en", "q_balanced") => "Balanced",
+        ("zh", "q_balanced") => "均衡推荐",
+        ("ja", "q_balanced") => "バランス",
+        ("ko", "q_balanced") => "균형 (추천)",
+        ("es", "q_balanced") => "Equilibrado",
+        (_, "q_balanced") => "Cân bằng",
+
+        ("en", "q_high") => "High Quality",
+        ("zh", "q_high") => "高质量",
+        ("ja", "q_high") => "高画質",
+        ("ko", "q_high") => "고화질",
+        ("es", "q_high") => "Alta calidad",
+        (_, "q_high") => "Chất lượng cao",
+
+        ("en", "q_copy") => "Original Copy",
+        ("zh", "q_copy") => "无损直出",
+        ("ja", "q_copy") => "無劣化コピー",
+        ("ko", "q_copy") => "원본 유지",
+        ("es", "q_copy") => "Copia original",
+        (_, "q_copy") => "Giữ nguyên gốc",
+
+        ("en", "start_convert") => "START CONVERSION",
+        ("zh", "start_convert") => "开始转换",
+        ("ja", "start_convert") => "変換を開始",
+        ("ko", "start_convert") => "변환 시작",
+        ("es", "start_convert") => "INICIAR CONVERSIÓN",
+        (_, "start_convert") => "BẮT ĐẦU CHUYỂN ĐỔI",
+
+        ("en", "stop") => "Stop",
+        ("zh", "stop") => "停止",
+        ("ja", "stop") => "停止",
+        ("ko", "stop") => "중지",
+        ("es", "stop") => "Detener",
+        (_, "stop") => "Dừng lại",
+
+        ("en", "clear_queue") => "Clear All",
+        ("zh", "clear_queue") => "清空列表",
+        ("ja", "clear_queue") => "すべて削除",
+        ("ko", "clear_queue") => "모두 비우기",
+        ("es", "clear_queue") => "Vaciar todo",
+        (_, "clear_queue") => "Xóa hết",
+
+        ("en", "target_mb") => "Target File Size (MB)",
+        ("zh", "target_mb") => "目标文件大小 (MB)",
+        ("ja", "target_mb") => "目標ファイルサイズ (MB)",
+        ("ko", "target_mb") => "목표 파일 크기 (MB)",
+        ("es", "target_mb") => "Tamaño objetivo (MB)",
+        (_, "target_mb") => "Dung lượng mong muốn (MB)",
+
+        ("en", "tab_general") => "General & Language",
+        ("zh", "tab_general") => "常规与语言",
+        ("ja", "tab_general") => "一般・言語",
+        ("ko", "tab_general") => "일반 및 언어",
+        ("es", "tab_general") => "General e Idioma",
+        (_, "tab_general") => "Chung & Ngôn ngữ",
+
+        ("en", "language") => "Display Language:",
+        ("zh", "language") => "界面语言：",
+        ("ja", "language") => "表示言語：",
+        ("ko", "language") => "표시 언어:",
+        ("es", "language") => "Idioma:",
+        (_, "language") => "Ngôn ngữ hiển thị:",
+
+        ("en", "theme") => "Color Theme:",
+        ("zh", "theme") => "界面主题：",
+        ("ja", "theme") => "カラーテーマ：",
+        ("ko", "theme") => "색상 테마:",
+        ("es", "theme") => "Tema de color:",
+        (_, "theme") => "Bảng màu giao diện:",
+
+        ("en", "wallpaper") => "Custom Background Image",
+        ("zh", "wallpaper") => "自定义背景图片",
+        ("ja", "wallpaper") => "カスタム背景画像",
+        ("ko", "wallpaper") => "사용자 지정 배경 이미지",
+        ("es", "wallpaper") => "Imagen de fondo",
+        (_, "wallpaper") => "Hình nền giao diện bằng ảnh",
+
+        ("en", "choose_wallpaper") => "Choose Image...",
+        ("zh", "choose_wallpaper") => "选择图片...",
+        ("ja", "choose_wallpaper") => "画像を選択...",
+        ("ko", "choose_wallpaper") => "이미지 선택...",
+        ("es", "choose_wallpaper") => "Elegir imagen...",
+        (_, "choose_wallpaper") => "Chọn ảnh nền...",
+
+        ("en", "overwrite") => "Overwrite existing output files",
+        ("zh", "overwrite") => "覆盖已存在的输出文件",
+        ("ja", "overwrite") => "既存の出力ファイルを上書き",
+        ("ko", "overwrite") => "기존 출력 파일 덮어쓰기",
+        ("es", "overwrite") => "Sobrescribir archivos existentes",
+        (_, "overwrite") => "Ghi đè tệp đầu ra nếu trùng tên",
+
+        ("en", "open_folder_done") => "Open output folder when finished",
+        ("zh", "open_folder_done") => "完成后自动打开输出文件夹",
+        ("ja", "open_folder_done") => "完了時に出力フォルダを開く",
+        ("ko", "open_folder_done") => "완료 후 출력 폴더 열기",
+        ("es", "open_folder_done") => "Abrir carpeta de salida al terminar",
+        (_, "open_folder_done") => "Tự mở thư mục kết quả khi hoàn tất",
+
+        ("en", "play_sound") => "Play notification sound when done",
+        ("zh", "play_sound") => "完成后播放提示音",
+        ("ja", "play_sound") => "完了時に通知音を鳴らす",
+        ("ko", "play_sound") => "완료 시 알림음 재생",
+        ("es", "play_sound") => "Reproducir sonido al terminar",
+        (_, "play_sound") => "Phát âm báo khi chuyển đổi xong",
+
+        ("en", "shutdown_done") => "Shut down PC 60s after batch finishes",
+        ("zh", "shutdown_done") => "任务全部完成后 60 秒自动关机",
+        ("ja", "shutdown_done") => "完了60秒後にPCをシャットダウン",
+        ("ko", "shutdown_done") => "완료 60초 후 PC 자동 종료",
+        ("es", "shutdown_done") => "Apagar PC 60s tras finalizar",
+        (_, "shutdown_done") => "Tự tắt máy sau 60 giây khi xử lý xong",
+
+        ("en", "suffix") => "Output suffix:",
+        ("zh", "suffix") => "输出后缀：",
+        ("ja", "suffix") => "出力接尾辞：",
+        ("ko", "suffix") => "출력 접미사:",
+        ("es", "suffix") => "Sufijo de salida:",
+        (_, "suffix") => "Hậu tố tên tệp:",
+
+        ("en", "reset_defaults") => "Reset Defaults",
+        ("zh", "reset_defaults") => "恢复默认设置",
+        ("ja", "reset_defaults") => "初期設定に戻す",
+        ("ko", "reset_defaults") => "기본값 복원",
+        ("es", "reset_defaults") => "Restablecer",
+        (_, "reset_defaults") => "Khôi phục mặc định",
+
+        ("en", "cancel") => "Cancel",
+        ("zh", "cancel") => "取消",
+        ("ja", "cancel") => "キャンセル",
+        ("ko", "cancel") => "취소",
+        ("es", "cancel") => "Cancelar",
+        (_, "cancel") => "Hủy",
+
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_ui_tr_keys_resolve_non_empty_in_all_6_languages() {
+        let ui_src = include_str!("ui.rs");
+        let re = regex::Regex::new(r#"tr\([^,]+,\s*"([^"]+)"\)"#).unwrap();
+        let mut keys: Vec<String> = re
+            .captures_iter(ui_src)
+            .map(|c| c[1].to_string())
+            .collect();
+        for extra in ["q_light", "q_balanced", "q_high", "q_copy"] {
+            keys.push(extra.to_string());
+        }
+        keys.sort();
+        keys.dedup();
+        assert!(!keys.is_empty());
+        for (lang, _) in LANGUAGES {
+            for k in &keys {
+                let val = tr(lang, k);
+                assert!(
+                    !val.is_empty(),
+                    "Missing i18n translation for lang={lang} key={k}"
+                );
+            }
+        }
     }
 }

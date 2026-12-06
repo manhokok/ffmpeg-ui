@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="FFmpeg Studio v3.0.0 — ManhLuu (Open Source Rust Edition)"
+    Language="1033"
+    Version="3.0.0"
+    Manufacturer="ManhLuu (06UDPM1 - lic.edu.vn)"
+    UpgradeCode="8D4F51A2-7B9C-4E12-A3B4-4D616E680001">
+
+    <Package
+      InstallerVersion="200"
+      Compressed="yes"
+      Platform="x64"
+      Description="Bo cai dat MSI FFmpeg Studio v3.0.0 (Open Source Rust Edition) - ManhLuu (06UDPM1, Truong Cao dang Ly Thai To)"
+      Comments="MIT Open Source | https://github.com/manhokok | https://lic.edu.vn" />
+
+    <Media Id="1" Cabinet="ffmpegstudio.cab" EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.SourceDir)/assets/app_icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/manhokok/ffmpeg-ui" />
+    <Property Id="ARPHELPLINK" Value="https://lic.edu.vn" />
+    <Property Id="ARPCONTACT" Value="yanagifumimitsu@gmail.com" />
+    <Property Id="ARPCOMMENTS" Value="FFmpeg Studio Open Source (MIT) — ManhLuu (06UDPM1 - lic.edu.vn)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="PublisherFolder" Name="ManhLuu">
+          <Directory Id="INSTALLDIR" Name="FFmpegStudio">
+            <Component Id="MainExecutable" Guid="8D4F51A2-7B9C-4E12-A3B4-4D616E680101" Win64="yes">
+              <File
+                Id="FFmpegStudioExe"
+                Name="FFmpegStudio.exe"
+                Source="$(var.SourceDir)/dist/FFmpegStudio.exe"
+                KeyPath="yes" />
+              <Shortcut
+                Id="StartMenuShortcut"
+                Directory="ApplicationProgramsFolder"
+                Name="FFmpeg Studio"
+                Description="FFmpeg Studio v3.0.0 — Open Source Rust Edition (ManhLuu)"
+                WorkingDirectory="INSTALLDIR"
+                Icon="AppIcon.ico"
+                IconIndex="0"
+                Advertise="no"
+                Target="[INSTALLDIR]FFmpegStudio.exe" />
+              <Shortcut
+                Id="DesktopShortcut"
+                Directory="DesktopFolder"
+                Name="FFmpeg Studio"
+                Description="FFmpeg Studio v3.0.0 — Open Source Rust Edition (ManhLuu)"
+                WorkingDirectory="INSTALLDIR"
+                Icon="AppIcon.ico"
+                IconIndex="0"
+                Advertise="no"
+                Target="[INSTALLDIR]FFmpegStudio.exe" />
+            </Component>
+
+            <Component Id="DocumentationFiles" Guid="8D4F51A2-7B9C-4E12-A3B4-4D616E680102" Win64="yes">
+              <File
+                Id="ReadmeFile"
+                Name="README.md"
+                Source="$(var.SourceDir)/README.md"
+                KeyPath="yes" />
+              <File
+                Id="LicenseFile"
+                Name="LICENSE"
+                Source="$(var.SourceDir)/LICENSE" />
+              <File
+                Id="AppIconFile"
+                Name="app_icon.ico"
+                Source="$(var.SourceDir)/assets/app_icon.ico" />
+            </Component>
+
+            <Component Id="ContextMenuIntegration" Guid="8D4F51A2-7B9C-4E12-A3B4-4D616E680103" Win64="yes">
+              <RegistryValue
+                Root="HKCU"
+                Key="Software\ManhLuu\FFmpegStudio"
+                Name="InstallDir"
+                Type="string"
+                Value="[INSTALLDIR]"
+                KeyPath="yes" />
+              <RegistryValue
+                Root="HKCU"
+                Key="Software\Classes\*\shell\FFmpegStudioManhLuu"
+                Name=""
+                Type="string"
+                Value="Mo nhanh bang FFmpeg Studio (ManhLuu)" />
+              <RegistryValue
+                Root="HKCU"
+                Key="Software\Classes\*\shell\FFmpegStudioManhLuu"
+                Name="Icon"
+                Type="string"
+                Value="[INSTALLDIR]FFmpegStudio.exe" />
+              <RegistryValue
+                Root="HKCU"
+                Key="Software\Classes\*\shell\FFmpegStudioManhLuu\command"
+                Name=""
+                Type="string"
+                Value="&quot;[INSTALLDIR]FFmpegStudio.exe&quot; &quot;%1&quot;" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="FFmpeg Studio (ManhLuu)">
+          <Component Id="ApplicationShortcutFolder" Guid="8D4F51A2-7B9C-4E12-A3B4-4D616E680104">
+            <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\ManhLuu\FFmpegStudio"
+              Name="StartMenuCreated"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <Feature Id="ProductFeature" Title="FFmpeg Studio (ManhLuu)" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="DocumentationFiles" />
+      <ComponentRef Id="ContextMenuIntegration" />
+      <ComponentRef Id="ApplicationShortcutFolder" />
+    </Feature>
+  </Product>
+</Wix>

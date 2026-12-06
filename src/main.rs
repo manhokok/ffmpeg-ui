@@ -4,6 +4,7 @@ mod config;
 mod ffmpeg_engine;
 mod hardware;
 mod i18n;
+mod preview;
 mod ui;
 
 use eframe::egui;
@@ -44,6 +45,26 @@ fn configure_multilingual_fonts(ctx: &egui::Context) {
                 family.push("ui_primary".to_owned());
             }
             break;
+        }
+    }
+
+    // Windows symbol & emoji fallback fonts so UI icons render cleanly (no hollow boxes)
+    let symbol_candidates = [
+        ("ui_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+        ("ui_emj", r"C:\Windows\Fonts\seguiemj.ttf"),
+        ("ui_linux_sym", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ];
+    for (name, path) in symbol_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push(name.to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push(name.to_owned());
+            }
         }
     }
 
@@ -88,8 +109,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 790.0])
-        .with_min_inner_size([880.0, 620.0])
+        .with_inner_size([1320.0, 820.0])
+        .with_min_inner_size([1060.0, 680.0])
         .with_drag_and_drop(true)
         .with_title(title);
 

@@ -13,7 +13,11 @@ use std::thread;
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+#[cfg(windows)]
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimpleTask {
@@ -25,6 +29,8 @@ pub enum SimpleTask {
     MuteVideo,
     CaptureThumb,
     MergeVideos,
+    CompressImage,
+    ReplaceBgm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,16 +48,45 @@ pub struct SimpleExtraOptions {
     pub trim_end: String,
     pub thumb_time: String,
     pub overwrite: bool,
+    pub lossless_trim: bool,
+    pub strip_meta: bool,
+    pub loudnorm: bool,
+    pub denoise: bool,
+    pub image_format: String,
+    pub image_quality: u32,
+    pub bgm_path: String,
+    pub bgm_mix: bool,
+    pub bgm_vol_pct: u32,
+    // Visual Preview Monitor transforms synced into Simple Mode too
+    pub crop: String,
+    pub rotate: usize, // 0=None, 1=90CW, 2=90CCW, 3=180, 4=HFlip, 5=VFlip
+    pub speed: f64,
+    pub reverse: bool,
+    pub watermark_text: String,
 }
 
 impl Default for SimpleExtraOptions {
     fn default() -> Self {
         Self {
-            target_mb: 25,
+            target_mb: 9,
             trim_start: String::new(),
             trim_end: String::new(),
             thumb_time: "00:00:02".to_string(),
             overwrite: true,
+            lossless_trim: false,
+            strip_meta: false,
+            loudnorm: false,
+            denoise: false,
+            image_format: "webp".to_string(),
+            image_quality: 82,
+            bgm_path: String::new(),
+            bgm_mix: false,
+            bgm_vol_pct: 80,
+            crop: String::new(),
+            rotate: 0,
+            speed: 1.0,
+            reverse: false,
+            watermark_text: String::new(),
         }
     }
 }
@@ -71,6 +106,8 @@ pub struct VideoProOptions {
     pub abitrate: String,
     pub rotate: usize, // 0=None, 1=90CW, 2=90CCW, 3=180, 4=HFlip, 5=VFlip
     pub speed: f64,
+    pub reverse: bool,
+    pub lossless_trim: bool,
     pub trim_start: String,
     pub trim_end: String,
     pub crop: String,
@@ -78,6 +115,8 @@ pub struct VideoProOptions {
     pub faststart: bool,
     pub strip_meta: bool,
     pub keep_subs: bool,
+    pub loudnorm: bool,
+    pub denoise: bool,
 }
 
 impl Default for VideoProOptions {
@@ -96,6 +135,8 @@ impl Default for VideoProOptions {
             abitrate: "192k".into(),
             rotate: 0,
             speed: 1.0,
+            reverse: false,
+            lossless_trim: false,
             trim_start: String::new(),
             trim_end: String::new(),
             crop: String::new(),
@@ -103,6 +144,8 @@ impl Default for VideoProOptions {
             faststart: true,
             strip_meta: false,
             keep_subs: false,
+            loudnorm: false,
+            denoise: false,
         }
     }
 }
@@ -115,6 +158,8 @@ pub struct AudioProOptions {
     pub channels: usize, // 0=orig, 1=mono, 2=stereo, 3=5.1
     pub volume_pct: u32,
     pub loudnorm: bool,
+    pub denoise: bool,
+    pub strip_meta: bool,
     pub fade_in_sec: u32,
     pub fade_out_sec: u32,
     pub trim_start: String,
@@ -130,6 +175,8 @@ impl Default for AudioProOptions {
             channels: 0,
             volume_pct: 100,
             loudnorm: false,
+            denoise: false,
+            strip_meta: false,
             fade_in_sec: 0,
             fade_out_sec: 0,
             trim_start: String::new(),
@@ -294,6 +341,90 @@ pub fn calculate_target_video_bitrate_kbps(
     video_kbps.round() as u32
 }
 
+/// Real-time estimated output file size in MB based on source size, CRF, resolution, and trim.
+pub fn estimate_output_size_mb(
+    source_bytes: u64,
+    duration_sec: Option<f64>,
+    developer_mode: bool,
+    simple_task: SimpleTask,
+    simple_quality: SimpleQuality,
+    simple_extra: &SimpleExtraOptions,
+    video_opt: &VideoProOptions,
+) -> f64 {
+    let src_mb = (source_bytes as f64) / 1_048_576.0;
+    if src_mb <= 0.001 {
+        return 0.0;
+    }
+    let dur = duration_sec.unwrap_or(60.0).max(1.0);
+    let trim_start = if developer_mode {
+        &video_opt.trim_start
+    } else {
+        &simple_extra.trim_start
+    };
+    let trim_end = if developer_mode {
+        &video_opt.trim_end
+    } else {
+        &simple_extra.trim_end
+    };
+    let eff_dur = compute_expected_duration(Some(dur), trim_start, trim_end, 1.0).unwrap_or(dur);
+    let dur_ratio = (eff_dur / dur).clamp(0.02, 1.0);
+
+    if !developer_mode {
+        return match simple_task {
+            SimpleTask::TargetSize => (simple_extra.target_mb as f64) * 0.95,
+            SimpleTask::ExtractAudio => {
+                let kbps = match simple_quality {
+                    SimpleQuality::High | SimpleQuality::LosslessCopy => 850.0,
+                    SimpleQuality::Light => 128.0,
+                    SimpleQuality::Balanced => 192.0,
+                };
+                ((kbps * eff_dur) / 8192.0).max(0.05)
+            }
+            SimpleTask::MakeGif => ((eff_dur * 0.35) * dur_ratio).max(0.1),
+            SimpleTask::CompressChat => (src_mb * dur_ratio * 0.32).max(0.1),
+            SimpleTask::MuteVideo => (src_mb * dur_ratio * 0.92).max(0.1),
+            SimpleTask::CaptureThumb => 0.18,
+            SimpleTask::CompressImage => {
+                let f = if simple_extra.image_format == "avif" { 0.22 } else { 0.32 };
+                (src_mb * f).max(0.02)
+            }
+            SimpleTask::MergeVideos => src_mb * 2.0,
+            SimpleTask::ReplaceBgm => src_mb * dur_ratio,
+            SimpleTask::VideoMp4 => {
+                if simple_extra.lossless_trim || simple_quality == SimpleQuality::LosslessCopy {
+                    return (src_mb * dur_ratio).max(0.05);
+                }
+                let q = match simple_quality {
+                    SimpleQuality::Light => 0.38,
+                    SimpleQuality::Balanced => 0.62,
+                    SimpleQuality::High => 0.95,
+                    SimpleQuality::LosslessCopy => 1.0,
+                };
+                (src_mb * dur_ratio * q).max(0.05)
+            }
+        };
+    }
+
+    if video_opt.lossless_trim || video_opt.vcodec == "copy" {
+        return (src_mb * dur_ratio).max(0.05);
+    }
+    let crf_factor = 2.0_f64.powf((23.0 - video_opt.crf as f64) / 6.0);
+    let codec_factor = if video_opt.vcodec == "libx265" || video_opt.vcodec == "libvpx-vp9" {
+        0.65
+    } else if video_opt.vcodec == "libsvtav1" {
+        0.52
+    } else {
+        1.0
+    };
+    let res_factor = match video_opt.resolution {
+        4 => 0.55,
+        5 => 0.35,
+        6 => 0.22,
+        _ => 1.0,
+    };
+    (src_mb * dur_ratio * 0.68 * crf_factor * codec_factor * res_factor).clamp(0.05, src_mb * 2.5)
+}
+
 pub fn format_command_preview(ffmpeg_path: &str, args: &[String]) -> String {
     let exe = if ffmpeg_path.trim().is_empty() {
         "ffmpeg"
@@ -327,6 +458,22 @@ fn resolve_gpu(gpu_mode: usize, auto_gpu: GpuAccel) -> GpuAccel {
     }
 }
 
+fn double_bitrate_str(br: &str) -> String {
+    let s = br.trim();
+    if let Some(prefix) = s.strip_suffix(['k', 'K']) {
+        if let Ok(n) = prefix.trim().parse::<u64>() {
+            return format!("{}k", n.saturating_mul(2));
+        }
+    } else if let Some(prefix) = s.strip_suffix(['m', 'M']) {
+        if let Ok(n) = prefix.trim().parse::<u64>() {
+            return format!("{}M", n.saturating_mul(2));
+        }
+    } else if let Ok(n) = s.parse::<u64>() {
+        return n.saturating_mul(2).to_string();
+    }
+    s.to_string()
+}
+
 fn push_video_codec_args(
     args: &mut Vec<String>,
     codec: &str,
@@ -337,13 +484,19 @@ fn push_video_codec_args(
     ext: &str,
     yuv420p: bool,
 ) {
-    if codec == "copy" {
+    let resolved_codec = if codec.trim().is_empty() || codec.eq_ignore_ascii_case("auto") {
+        auto_codecs_for_container(ext).0
+    } else {
+        codec.trim()
+    };
+
+    if resolved_codec == "copy" {
         args.extend(["-c:v".into(), "copy".into()]);
         return;
     }
 
-    let enc = if gpu != GpuAccel::Cpu && (codec == "libx264" || codec == "libx265") {
-        let base = if codec == "libx264" { "h264" } else { "hevc" };
+    let enc = if gpu != GpuAccel::Cpu && (resolved_codec == "libx264" || resolved_codec == "libx265") {
+        let base = if resolved_codec == "libx264" { "h264" } else { "hevc" };
         let suf = match gpu {
             GpuAccel::Nvenc => "nvenc",
             GpuAccel::Qsv => "qsv",
@@ -352,13 +505,21 @@ fn push_video_codec_args(
         };
         format!("{base}_{suf}")
     } else {
-        codec.to_string()
+        resolved_codec.to_string()
     };
 
     args.extend(["-c:v".into(), enc.clone()]);
     if !vbitrate.trim().is_empty() {
         let br = vbitrate.trim().to_string();
-        args.extend(["-b:v".into(), br.clone(), "-maxrate".into(), br.clone(), "-bufsize".into(), format!("{br}")]);
+        let buf = double_bitrate_str(&br);
+        args.extend([
+            "-b:v".into(),
+            br.clone(),
+            "-maxrate".into(),
+            br,
+            "-bufsize".into(),
+            buf,
+        ]);
     } else if enc == "libx264" || enc == "libx265" || enc == "libsvtav1" {
         args.extend(["-crf".into(), crf.to_string()]);
     } else if enc == "libvpx-vp9" {
@@ -393,8 +554,8 @@ fn push_video_codec_args(
     if enc == "libvpx-vp9" {
         args.extend(["-row-mt".into(), "1".into()]);
     }
-    if (enc == "libx264" || enc == "libx265") && !preset.is_empty() {
-        args.extend(["-preset".into(), preset.to_string()]);
+    if (enc == "libx264" || enc == "libx265") && !preset.trim().is_empty() {
+        args.extend(["-preset".into(), preset.trim().to_string()]);
     }
     if enc == "prores_ks" {
         args.extend(["-pix_fmt".into(), "yuv422p10le".into()]);
@@ -404,6 +565,16 @@ fn push_video_codec_args(
     if (enc.contains("265") || enc.contains("hevc")) && matches!(ext, "mp4" | "mov" | "m4v") {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
+}
+
+fn escape_drawtext(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', r"\\")
+        .replace(':', r"\:")
+        .replace('\'', r"\'")
+        .replace('%', r"\%")
+        .replace(',', r"\,")
+        .replace(';', r"\;")
 }
 
 pub fn build_simple_args(
@@ -424,10 +595,65 @@ pub fn build_simple_args(
 
     let has_trim_start = !extra.trim_start.trim().is_empty();
     let has_trim_end = !extra.trim_end.trim().is_empty();
+    let safe_speed = if extra.speed.is_finite() {
+        extra.speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+
+    let mut vf_static: Vec<String> = Vec::new();
+    if !extra.crop.trim().is_empty() {
+        vf_static.push(format!("crop={}", extra.crop.trim()));
+    }
+    match extra.rotate {
+        1 => vf_static.push("transpose=1".into()),
+        2 => vf_static.push("transpose=2".into()),
+        3 => {
+            vf_static.push("hflip".into());
+            vf_static.push("vflip".into());
+        }
+        4 => vf_static.push("hflip".into()),
+        5 => vf_static.push("vflip".into()),
+        _ => {}
+    }
+
+    let mut vf_preview = vf_static.clone();
+    if (safe_speed - 1.0).abs() > 0.01 {
+        let factor = 1.0 / safe_speed;
+        vf_preview.push(format!("setpts={factor:.4}*PTS"));
+    }
+    if extra.reverse {
+        vf_preview.push("reverse".into());
+    }
+    if !extra.watermark_text.trim().is_empty() {
+        let esc = escape_drawtext(&extra.watermark_text);
+        let draw = format!(
+            "drawtext=text='{esc}':fontcolor=white:fontsize=28:x=w-tw-24:y=h-th-24:box=1:boxcolor=black@0.45:boxborderw=8"
+        );
+        vf_static.push(draw.clone());
+        vf_preview.push(draw);
+    }
+
+    let mut af_chain: Vec<String> = Vec::new();
+    if let Some(atempo) = crate::preview::build_atempo_filter(safe_speed) {
+        af_chain.push(atempo);
+    }
+    if extra.reverse {
+        af_chain.push("areverse".into());
+    }
+    if extra.denoise {
+        af_chain.push("afftdn=nf=-25".into());
+    }
+    if extra.loudnorm {
+        af_chain.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
+    }
+    let is_lossless = (extra.lossless_trim || quality == SimpleQuality::LosslessCopy)
+        && af_chain.is_empty()
+        && vf_preview.is_empty();
 
     match task {
         SimpleTask::VideoMp4 => {
-            if auto_gpu != GpuAccel::Cpu && quality != SimpleQuality::LosslessCopy {
+            if auto_gpu != GpuAccel::Cpu && !is_lossless {
                 args.extend(["-hwaccel".into(), "auto".into()]);
             }
             if has_trim_start {
@@ -437,17 +663,25 @@ pub fn build_simple_args(
                 args.extend(["-to".into(), extra.trim_end.trim().replace(',', ".")]);
             }
             args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
-            let (codec, crf, preset, abr) = match quality {
-                SimpleQuality::Light => ("libx264", 28, "fast", "128k"),
-                SimpleQuality::Balanced => ("libx264", 23, "medium", "192k"),
-                SimpleQuality::High => ("libx264", 18, "slow", "256k"),
-                SimpleQuality::LosslessCopy => ("copy", 0, "", "192k"),
-            };
-            push_video_codec_args(&mut args, codec, auto_gpu, crf, preset, "", "mp4", true);
-            if codec == "copy" {
-                args.extend(["-c:a".into(), "copy".into()]);
+            if is_lossless {
+                args.extend(["-c".into(), "copy".into()]);
             } else {
+                let (crf, preset, abr) = match quality {
+                    SimpleQuality::Light => (28, "fast", "128k"),
+                    SimpleQuality::High => (18, "slow", "256k"),
+                    _ => (23, "medium", "192k"),
+                };
+                if !vf_preview.is_empty() {
+                    args.extend(["-vf".into(), vf_preview.join(",")]);
+                }
+                push_video_codec_args(&mut args, "libx264", auto_gpu, crf, preset, "", "mp4", true);
                 args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), abr.into()]);
+                if !af_chain.is_empty() {
+                    args.extend(["-af".into(), af_chain.join(",")]);
+                }
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
             }
             args.extend(["-movflags".into(), "+faststart".into()]);
             args.push(output.to_string_lossy().into_owned());
@@ -476,6 +710,12 @@ pub fn build_simple_args(
                     args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), "192k".into()]);
                 }
             }
+            if !af_chain.is_empty() {
+                args.extend(["-af".into(), af_chain.join(",")]);
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
             args.push(output.to_string_lossy().into_owned());
         }
         SimpleTask::MakeGif => {
@@ -490,8 +730,13 @@ pub fn build_simple_args(
                 SimpleQuality::Balanced => (12, 480),
                 SimpleQuality::High | SimpleQuality::LosslessCopy => (15, 640),
             };
+            let prefix = if vf_preview.is_empty() {
+                String::new()
+            } else {
+                format!("{},", vf_preview.join(","))
+            };
             let vf = format!(
-                "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+                "{prefix}fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
             );
             args.extend([
                 "-i".into(),
@@ -502,8 +747,11 @@ pub fn build_simple_args(
                 vf,
                 "-loop".into(),
                 "0".into(),
-                output.to_string_lossy().into_owned(),
             ]);
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.push(output.to_string_lossy().into_owned());
         }
         SimpleTask::CompressChat => {
             if has_trim_start {
@@ -514,13 +762,26 @@ pub fn build_simple_args(
             }
             args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
             push_video_codec_args(&mut args, "libx264", auto_gpu, 28, "fast", "", "mp4", true);
+            let mut vf_parts = vf_preview.clone();
+            vf_parts.push(
+                "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+                    .into(),
+            );
             args.extend([
                 "-vf".into(),
-                "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+                vf_parts.join(","),
                 "-c:a".into(),
                 "aac".into(),
                 "-b:a".into(),
                 "128k".into(),
+            ]);
+            if !af_chain.is_empty() {
+                args.extend(["-af".into(), af_chain.join(",")]);
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.extend([
                 "-movflags".into(),
                 "+faststart".into(),
                 output.to_string_lossy().into_owned(),
@@ -538,11 +799,14 @@ pub fn build_simple_args(
                 probed_duration,
                 &extra.trim_start,
                 &extra.trim_end,
-                1.0,
+                safe_speed,
             )
             .unwrap_or(60.0);
             let audio_kbps = if extra.target_mb <= 10 { 96 } else { 128 };
             let v_kbps = calculate_target_video_bitrate_kbps(extra.target_mb, est_dur, audio_kbps);
+            if !vf_preview.is_empty() {
+                args.extend(["-vf".into(), vf_preview.join(",")]);
+            }
             push_video_codec_args(
                 &mut args,
                 "libx264",
@@ -558,6 +822,14 @@ pub fn build_simple_args(
                 "aac".into(),
                 "-b:a".into(),
                 format!("{audio_kbps}k"),
+            ]);
+            if !af_chain.is_empty() {
+                args.extend(["-af".into(), af_chain.join(",")]);
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.extend([
                 "-movflags".into(),
                 "+faststart".into(),
                 output.to_string_lossy().into_owned(),
@@ -570,12 +842,18 @@ pub fn build_simple_args(
             if has_trim_end {
                 args.extend(["-to".into(), extra.trim_end.trim().replace(',', ".")]);
             }
+            args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
+            if vf_preview.is_empty() {
+                args.extend(["-c:v".into(), "copy".into()]);
+            } else {
+                args.extend(["-vf".into(), vf_preview.join(",")]);
+                push_video_codec_args(&mut args, "libx264", auto_gpu, 23, "medium", "", "mp4", true);
+            }
+            args.push("-an".into());
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
             args.extend([
-                "-i".into(),
-                input.to_string_lossy().into_owned(),
-                "-c:v".into(),
-                "copy".into(),
-                "-an".into(),
                 "-movflags".into(),
                 "+faststart".into(),
                 output.to_string_lossy().into_owned(),
@@ -594,23 +872,133 @@ pub fn build_simple_args(
                 input.to_string_lossy().into_owned(),
                 "-frames:v".into(),
                 "1".into(),
-                "-q:v".into(),
-                "2".into(),
+            ]);
+            if !vf_static.is_empty() {
+                args.extend(["-vf".into(), vf_static.join(",")]);
+            }
+            args.extend(["-q:v".into(), "2".into()]);
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.push(output.to_string_lossy().into_owned());
+        }
+        SimpleTask::CompressImage => {
+            args.extend([
+                "-i".into(),
+                input.to_string_lossy().into_owned(),
+                "-frames:v".into(),
+                "1".into(),
+            ]);
+            if !vf_static.is_empty() {
+                args.extend(["-vf".into(), vf_static.join(",")]);
+            }
+            let fmt = extra.image_format.trim().to_ascii_lowercase();
+            if fmt == "avif" {
+                let crf = 62u32.saturating_sub(extra.image_quality / 2).clamp(12, 50);
+                args.extend([
+                    "-c:v".into(),
+                    "libaom-av1".into(),
+                    "-still-picture".into(),
+                    "1".into(),
+                    "-crf".into(),
+                    crf.to_string(),
+                ]);
+            } else if fmt == "jpg" || fmt == "jpeg" {
+                let q = ((100u32.saturating_sub(extra.image_quality)) / 3).clamp(2, 31);
+                args.extend(["-c:v".into(), "mjpeg".into(), "-q:v".into(), q.to_string()]);
+            } else if fmt == "png" {
+                args.extend(["-c:v".into(), "png".into()]);
+            } else if fmt == "bmp" {
+                args.extend(["-c:v".into(), "bmp".into()]);
+            } else {
+                args.extend([
+                    "-c:v".into(),
+                    "libwebp".into(),
+                    "-quality".into(),
+                    extra.image_quality.clamp(10, 100).to_string(),
+                ]);
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.push(output.to_string_lossy().into_owned());
+        }
+        SimpleTask::ReplaceBgm => {
+            if has_trim_start {
+                args.extend(["-ss".into(), extra.trim_start.trim().replace(',', ".")]);
+            }
+            if has_trim_end {
+                args.extend(["-to".into(), extra.trim_end.trim().replace(',', ".")]);
+            }
+            let bgm = if extra.bgm_path.trim().is_empty() {
+                "bgm_audio.mp3".to_string()
+            } else {
+                extra.bgm_path.trim().to_string()
+            };
+            args.extend([
+                "-i".into(),
+                input.to_string_lossy().into_owned(),
+                "-i".into(),
+                bgm,
+            ]);
+            if extra.bgm_mix {
+                let vol = (extra.bgm_vol_pct as f64) / 100.0;
+                if vf_preview.is_empty() {
+                    args.extend([
+                        "-filter_complex".into(),
+                        format!("[1:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"),
+                        "-map".into(),
+                        "0:v:0".into(),
+                        "-map".into(),
+                        "[aout]".into(),
+                        "-c:v".into(),
+                        "copy".into(),
+                    ]);
+                } else {
+                    let vf_joined = vf_preview.join(",");
+                    args.extend([
+                        "-filter_complex".into(),
+                        format!("[0:v]{vf_joined}[vout];[1:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"),
+                        "-map".into(),
+                        "[vout]".into(),
+                        "-map".into(),
+                        "[aout]".into(),
+                    ]);
+                    push_video_codec_args(&mut args, "libx264", auto_gpu, 23, "medium", "", "mp4", true);
+                }
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            } else {
+                args.extend([
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "1:a:0".into(),
+                ]);
+                if vf_preview.is_empty() {
+                    args.extend(["-c:v".into(), "copy".into()]);
+                } else {
+                    args.extend(["-vf".into(), vf_preview.join(",")]);
+                    push_video_codec_args(&mut args, "libx264", auto_gpu, 23, "medium", "", "mp4", true);
+                }
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-shortest".into(),
+                ]);
+            }
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.extend([
+                "-movflags".into(),
+                "+faststart".into(),
                 output.to_string_lossy().into_owned(),
             ]);
         }
         SimpleTask::MergeVideos => {
-            args.extend([
-                "-f".into(),
-                "concat".into(),
-                "-safe".into(),
-                "0".into(),
-                "-i".into(),
-                input.to_string_lossy().into_owned(),
-                "-c".into(),
-                "copy".into(),
-                output.to_string_lossy().into_owned(),
-            ]);
+            return build_merge_preview_args(input, output, false, "mp4", extra.overwrite);
         }
     }
 
@@ -625,6 +1013,11 @@ pub fn build_video_pro_args(
     overwrite: bool,
 ) -> Vec<String> {
     let gpu = resolve_gpu(opt.gpu_mode, auto_gpu);
+    let safe_speed = if opt.speed.is_finite() {
+        opt.speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
     let mut vf: Vec<String> = Vec::new();
     if !opt.crop.trim().is_empty() {
         vf.push(format!("crop={}", opt.crop.trim()));
@@ -647,22 +1040,25 @@ pub fn build_video_pro_args(
         let norm = opt.custom_res.trim().replace(['x', 'X'], ":");
         vf.push(format!("scale={norm}"));
     }
-    if (opt.speed - 1.0).abs() > 0.001 {
-        vf.push(format!("setpts=PTS/{:.4}", opt.speed));
+    if (safe_speed - 1.0).abs() > 0.01 {
+        vf.push(format!("setpts=PTS/{safe_speed:.4}"));
+    }
+    if opt.reverse {
+        vf.push("reverse".into());
     }
 
     let mut af: Vec<String> = Vec::new();
-    if (opt.speed - 1.0).abs() > 0.001 {
-        let mut f = opt.speed;
-        while f > 2.0 {
-            af.push("atempo=2".into());
-            f /= 2.0;
-        }
-        while f < 0.5 {
-            af.push("atempo=0.5".into());
-            f *= 2.0;
-        }
-        af.push(format!("atempo={:.4}", f));
+    if let Some(atempo) = crate::preview::build_atempo_filter(safe_speed) {
+        af.push(atempo);
+    }
+    if opt.reverse {
+        af.push("areverse".into());
+    }
+    if opt.denoise {
+        af.push("afftdn=nf=-25".into());
+    }
+    if opt.loudnorm {
+        af.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
     }
 
     let mut args = vec![
@@ -671,7 +1067,42 @@ pub fn build_video_pro_args(
         "-nostdin".into(),
         "-stats".into(),
     ];
-    if gpu != GpuAccel::Cpu && opt.vcodec != "copy" {
+    let has_fps = !opt.fps.trim().is_empty();
+    if opt.lossless_trim && vf.is_empty() && af.is_empty() && !has_fps {
+        if !opt.trim_start.trim().is_empty() {
+            args.extend(["-ss".into(), opt.trim_start.trim().replace(',', ".")]);
+        }
+        if !opt.trim_end.trim().is_empty() {
+            args.extend(["-to".into(), opt.trim_end.trim().replace(',', ".")]);
+        }
+        args.extend([
+            "-i".into(),
+            input.to_string_lossy().into_owned(),
+            "-c".into(),
+            "copy".into(),
+        ]);
+        if opt.strip_meta {
+            args.extend(["-map_metadata".into(), "-1".into()]);
+        }
+        if opt.faststart && matches!(opt.format.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(output.to_string_lossy().into_owned());
+        return args;
+    }
+
+    let resolved_vc = if opt.vcodec.trim().is_empty() || opt.vcodec.eq_ignore_ascii_case("auto") {
+        auto_codecs_for_container(&opt.format).0
+    } else {
+        opt.vcodec.trim()
+    };
+    let eff_vc = if resolved_vc == "copy" && (!vf.is_empty() || has_fps) {
+        auto_codecs_for_container(&opt.format).0
+    } else {
+        resolved_vc
+    };
+
+    if gpu != GpuAccel::Cpu && eff_vc != "copy" {
         args.extend(["-hwaccel".into(), "auto".into()]);
     }
     if !opt.trim_start.trim().is_empty() {
@@ -693,14 +1124,6 @@ pub fn build_video_pro_args(
         args.extend(["-map".into(), "0:s?".into()]);
     }
 
-    let eff_vc = if opt.vcodec == "copy" && (!vf.is_empty() || !opt.fps.is_empty()) {
-        "libx264"
-    } else if opt.vcodec.is_empty() {
-        "libx264"
-    } else {
-        opt.vcodec.as_str()
-    };
-
     push_video_codec_args(
         &mut args,
         eff_vc,
@@ -714,26 +1137,31 @@ pub fn build_video_pro_args(
     if !vf.is_empty() && eff_vc != "copy" {
         args.extend(["-vf".into(), vf.join(",")]);
     }
-    if !opt.fps.is_empty() && eff_vc != "copy" {
-        args.extend(["-r".into(), opt.fps.clone()]);
+    if has_fps && eff_vc != "copy" {
+        args.extend(["-r".into(), opt.fps.trim().to_string()]);
     }
 
-    match opt.acodec.as_str() {
+    let raw_ac = if opt.acodec.trim().is_empty() || opt.acodec.eq_ignore_ascii_case("auto") {
+        auto_codecs_for_container(&opt.format).1
+    } else {
+        opt.acodec.trim()
+    };
+    match raw_ac {
         "none" => args.push("-an".into()),
         "copy" if af.is_empty() => args.extend(["-c:a".into(), "copy".into()]),
         other => {
             let ac = if other.is_empty() || other == "copy" {
-                "aac"
+                auto_codecs_for_container(&opt.format).1
             } else {
                 other
             };
             args.extend(["-c:a".into(), ac.into()]);
             if !matches!(ac, "flac" | "pcm_s16le" | "pcm_s16be") {
-                args.extend(["-b:a".into(), opt.abitrate.clone()]);
+                args.extend(["-b:a".into(), opt.abitrate.trim().to_string()]);
             }
         }
     }
-    if !af.is_empty() && opt.acodec != "none" {
+    if !af.is_empty() && raw_ac != "none" {
         args.extend(["-af".into(), af.join(",")]);
     }
     if opt.faststart && matches!(opt.format.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
@@ -806,6 +1234,9 @@ pub fn build_audio_pro_args(
     if opt.volume_pct != 100 {
         af.push(format!("volume={:.4}", opt.volume_pct as f64 / 100.0));
     }
+    if opt.denoise {
+        af.push("afftdn=nf=-25".into());
+    }
     if opt.loudnorm {
         af.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
     }
@@ -828,6 +1259,9 @@ pub fn build_audio_pro_args(
     }
     if !af.is_empty() {
         args.extend(["-af".into(), af.join(",")]);
+    }
+    if opt.strip_meta {
+        args.extend(["-map_metadata".into(), "-1".into()]);
     }
     args.push(output.to_string_lossy().into_owned());
     args
@@ -857,28 +1291,90 @@ pub fn build_gif_pro_args(
         "-an".into(),
         "-sn".into(),
     ]);
+    let img_fmt = opt.image_format.trim().to_ascii_lowercase();
     if opt.mode == 0 {
-        let mut vf = format!("fps={}", opt.fps);
+        let mut vf = format!("fps={}", opt.fps.max(1));
         if opt.width > 0 {
             vf.push_str(&format!(",scale={}:-1:flags=lanczos", opt.width));
         }
         if opt.hq_palette {
-            vf.push_str(",split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse");
+            vf.push_str(",split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3");
         }
         args.extend(["-vf".into(), vf, "-loop".into(), "0".into()]);
     } else if opt.mode == 1 {
-        let mut vf = format!("fps={}", opt.fps);
+        let mut vf = format!("fps={}", opt.fps.max(1));
         if opt.width > 0 {
             vf.push_str(&format!(",scale={}:-1", opt.width));
         }
         args.extend(["-vf".into(), vf]);
-        if opt.image_format == "jpg" {
+        if img_fmt == "jpg" || img_fmt == "jpeg" {
             args.extend(["-q:v".into(), "2".into()]);
+        } else if img_fmt == "webp" {
+            args.extend(["-c:v".into(), "libwebp".into(), "-quality".into(), "90".into()]);
         }
     } else {
         args.extend(["-frames:v".into(), "1".into()]);
-        if opt.image_format == "jpg" {
+        if opt.width > 0 {
+            args.extend(["-vf".into(), format!("scale={}:-1", opt.width)]);
+        }
+        if img_fmt == "jpg" || img_fmt == "jpeg" {
             args.extend(["-q:v".into(), "2".into()]);
+        } else if img_fmt == "webp" {
+            args.extend(["-c:v".into(), "libwebp".into(), "-quality".into(), "90".into()]);
+        }
+    }
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+pub fn build_merge_preview_args(
+    concat_list_path: &Path,
+    output: &Path,
+    reencode: bool,
+    ext: &str,
+    overwrite: bool,
+) -> Vec<String> {
+    let audio_only = matches!(ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus");
+    let mut args = vec![
+        if overwrite { "-y" } else { "-n" }.into(),
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-stats".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        concat_list_path.to_string_lossy().into_owned(),
+    ];
+    if audio_only {
+        args.push("-vn".into());
+    }
+    if !reencode {
+        args.extend(["-c".into(), "copy".into()]);
+    } else if audio_only {
+        let ac = audio_codec_for_ext(ext);
+        args.extend(["-c:a".into(), ac.into()]);
+        if !matches!(ac, "flac" | "pcm_s16le" | "pcm_s16be") {
+            args.extend(["-b:a".into(), "192k".into()]);
+        }
+    } else {
+        args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-crf".into(),
+            "20".into(),
+            "-preset".into(),
+            "medium".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+        ]);
+        if matches!(ext, "mp4" | "mov" | "m4v") {
+            args.extend(["-movflags".into(), "+faststart".into()]);
         }
     }
     args.push(output.to_string_lossy().into_owned());
@@ -903,50 +1399,7 @@ pub fn build_merge_job(
     }
     std::fs::write(&list_path, content).ok()?;
 
-    let audio_only = matches!(ext, "mp3" | "m4a" | "wav" | "flac");
-    let mut args = vec![
-        if overwrite { "-y" } else { "-n" }.into(),
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-stats".into(),
-        "-f".into(),
-        "concat".into(),
-        "-safe".into(),
-        "0".into(),
-        "-i".into(),
-        list_path.to_string_lossy().into_owned(),
-    ];
-    if audio_only {
-        args.push("-vn".into());
-    }
-    if !reencode {
-        args.extend(["-c".into(), "copy".into()]);
-    } else if audio_only {
-        let ac = audio_codec_for_ext(ext);
-        args.extend(["-c:a".into(), ac.into()]);
-        if !matches!(ac, "flac" | "pcm_s16le") {
-            args.extend(["-b:a".into(), "192k".into()]);
-        }
-    } else {
-        args.extend([
-            "-c:v".into(),
-            "libx264".into(),
-            "-crf".into(),
-            "20".into(),
-            "-preset".into(),
-            "medium".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-        ]);
-        if matches!(ext, "mp4" | "mov" | "m4v") {
-            args.extend(["-movflags".into(), "+faststart".into()]);
-        }
-    }
-    args.push(output.to_string_lossy().into_owned());
+    let args = build_merge_preview_args(&list_path, output, reencode, ext, overwrite);
 
     Some(ConversionJob {
         input: inputs[0].clone(),
@@ -959,7 +1412,13 @@ pub fn build_merge_job(
 }
 
 fn esc_ff_path(p: &str) -> String {
-    p.replace('\\', "/").replace(':', "\\:")
+    p.replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "\\'")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
 }
 
 pub fn build_subwm_args(
@@ -994,7 +1453,7 @@ pub fn build_subwm_args(
         chain.push(format!(
             "subtitles='{}':force_style='FontSize={}'",
             esc_ff_path(opt.sub_path.trim()),
-            opt.sub_size
+            opt.sub_size.max(10)
         ));
     }
     if opt.txt_enabled && !opt.txt_content.trim().is_empty() {
@@ -1005,10 +1464,15 @@ pub fn build_subwm_args(
             4 => "x=(w-tw)/2:y=(h-th)/2",
             _ => "x=w-tw-20:y=h-th-20",
         };
-        let safe_txt = opt.txt_content.replace('\'', "\\'").replace(':', "\\:");
+        let safe_txt = escape_drawtext(&opt.txt_content);
+        let col = if opt.txt_color.trim().is_empty() {
+            "white"
+        } else {
+            opt.txt_color.trim()
+        };
         chain.push(format!(
-            "drawtext=text='{safe_txt}':fontsize={}:fontcolor={}:shadowcolor=black@0.6:shadowx=2:shadowy=2:{xy}",
-            opt.txt_size, opt.txt_color
+            "drawtext=text='{safe_txt}':fontsize={}:fontcolor={col}:shadowcolor=black@0.6:shadowx=2:shadowy=2:{xy}",
+            opt.txt_size.max(10)
         ));
     }
 
@@ -1136,11 +1600,34 @@ fn process_stderr_stream<R: Read>(
     }
 }
 
+/// Inserts Eco Mode `-threads N` both globally (decoder cap) and before output (encoder cap).
+pub fn apply_cpu_threads_to_args(args: &[String], cpu_threads: u32) -> Vec<String> {
+    if cpu_threads == 0 || args.is_empty() {
+        return args.to_vec();
+    }
+    let tc = cpu_threads.clamp(1, 32).to_string();
+    let mut out = Vec::with_capacity(args.len() + 4);
+    out.push("-threads".to_string());
+    out.push(tc.clone());
+    if args.len() >= 1 {
+        let last_idx = args.len() - 1;
+        out.extend(args[..last_idx].iter().cloned());
+        if !args.windows(2).any(|w| w[0] == "-threads") {
+            out.push("-threads".to_string());
+            out.push(tc);
+        }
+        out.push(args[last_idx].clone());
+    }
+    out
+}
+
 pub fn spawn_batch_runner(
     ffmpeg_path: PathBuf,
     jobs: Vec<ConversionJob>,
     cancel_flag: Arc<AtomicBool>,
     active_child: Arc<Mutex<Option<Child>>>,
+    cpu_threads: u32,
+    process_priority: u8,
 ) -> mpsc::Receiver<RunnerEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1162,13 +1649,24 @@ pub fn spawn_batch_runner(
                 jobs.len(),
                 job.input.display()
             )));
+            let full_args = apply_cpu_threads_to_args(&job.args, cpu_threads);
+
             let mut cmd = Command::new(&ffmpeg_path);
-            cmd.args(&job.args)
+            cmd.args(&full_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
             #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            {
+                let prio_flag = match process_priority {
+                    1 => BELOW_NORMAL_PRIORITY_CLASS,
+                    2 => IDLE_PRIORITY_CLASS,
+                    _ => 0,
+                };
+                cmd.creation_flags(CREATE_NO_WINDOW | prio_flag);
+            }
+            #[cfg(not(windows))]
+            let _ = process_priority;
 
             match cmd.spawn() {
                 Ok(mut child) => {
@@ -1258,6 +1756,9 @@ pub fn spawn_batch_runner(
                     });
                 }
                 Err(e) => {
+                    for tmp in &job.temp_files {
+                        let _ = std::fs::remove_file(tmp);
+                    }
                     fail_count += 1;
                     let _ = tx.send(RunnerEvent::Log(format!("ERROR: {e}")));
                     let _ = tx.send(RunnerEvent::JobDone {
@@ -1267,6 +1768,13 @@ pub fn spawn_batch_runner(
                         output: job.output.clone(),
                     });
                 }
+            }
+        }
+
+        // Guarantee temp files for any skipped/cancelled jobs are removed too
+        for job in &jobs {
+            for tmp in &job.temp_files {
+                let _ = std::fs::remove_file(tmp);
             }
         }
 
@@ -1405,6 +1913,46 @@ pub fn check_container_codec_compat(
     None
 }
 
+fn is_valid_crop_expr(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 && parts.len() != 4 {
+        return false;
+    }
+    let w = parts[0].trim().parse::<u32>().ok().unwrap_or(0);
+    let h = parts[1].trim().parse::<u32>().ok().unwrap_or(0);
+    if w < 16 || h < 16 {
+        return false;
+    }
+    if parts.len() == 4 {
+        if parts[2].trim().parse::<u32>().is_err() || parts[3].trim().parse::<u32>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_custom_res(raw: &str) -> bool {
+    let norm = raw.trim().replace(['x', 'X'], ":");
+    let parts: Vec<&str> = norm.split(':').collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let valid_dim = |s: &str| -> bool {
+        if let Ok(v) = s.trim().parse::<i32>() {
+            v == -1 || v == -2 || v >= 16
+        } else {
+            false
+        }
+    };
+    let a = valid_dim(parts[0]);
+    let b = valid_dim(parts[1]);
+    a && b && !(parts[0].trim().starts_with('-') && parts[1].trim().starts_with('-'))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn validate_conversion_plan(
     lang: &str,
@@ -1459,10 +2007,13 @@ pub fn validate_conversion_plan(
                 | SimpleTask::TargetSize
                 | SimpleTask::MuteVideo
                 | SimpleTask::CaptureThumb
+                | SimpleTask::ReplaceBgm
         );
     let is_dev_video_only = developer_mode && matches!(dev_tab_idx, 0 | 2 | 4);
     let is_merge = (!developer_mode && simple_task == SimpleTask::MergeVideos)
         || (developer_mode && dev_tab_idx == 3);
+    let allows_images = (!developer_mode && simple_task == SimpleTask::CompressImage)
+        || (developer_mode && dev_tab_idx == 5);
 
     if (is_simple_video_only || is_dev_video_only) && audio_only > 0 {
         issues.push(ValidationIssue {
@@ -1480,29 +2031,104 @@ pub fn validate_conversion_plan(
         });
     }
 
-    if images > 0 && !(developer_mode && dev_tab_idx == 5) {
+    if images > 0 && !allows_images {
         issues.push(ValidationIssue {
             severity: ValidationSeverity::Error,
             message: if vi {
-                format!("Có {images} tệp ảnh tĩnh trong danh sách — không thể chuyển đổi như video/âm thanh. Hãy xóa khỏi hàng đợi.")
+                format!("Có {images} tệp ảnh tĩnh trong danh sách — hãy chọn tác vụ Nén ảnh WebP/AVIF hoặc xóa khỏi hàng đợi.")
             } else {
-                format!("{images} static image file(s) cannot be converted as video/audio timelines. Remove them from the queue.")
+                format!("{images} static image file(s) require Compress Image (WebP/AVIF) mode or removal from the queue.")
             },
             fix: Some(ValidationFix::RemoveInvalidFiles),
         });
     }
 
+    if !developer_mode && simple_task == SimpleTask::TargetSize && simple_extra.target_mb < 1 {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                "Dung lượng mục tiêu tối thiểu phải từ 1 MB trở lên.".into()
+            } else {
+                "Target size must be at least 1 MB.".into()
+            },
+            fix: None,
+        });
+    }
+
+    if !developer_mode && simple_task == SimpleTask::ReplaceBgm {
+        if simple_extra.bgm_path.trim().is_empty() {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Chưa chọn tệp nhạc nền (.mp3/.wav/.m4a) để ghép vào video.".into()
+                } else {
+                    "Pick a background audio file (.mp3/.wav/.m4a) first.".into()
+                },
+                fix: None,
+            });
+        } else if !Path::new(simple_extra.bgm_path.trim()).is_file() {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Tệp nhạc nền đã chọn không còn tồn tại trên đĩa.".into()
+                } else {
+                    "Selected background audio file does not exist.".into()
+                },
+                fix: None,
+            });
+        }
+    }
+
+    if !developer_mode && !is_valid_crop_expr(&simple_extra.crop) {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            message: if vi {
+                "Thông số Crop không hợp lệ (dùng w:h hoặc w:h:x:y, tối thiểu 16px).".into()
+            } else {
+                "Invalid Crop expression (expected w:h or w:h:x:y with >= 16px).".into()
+            },
+            fix: None,
+        });
+    }
+
     if developer_mode && dev_tab_idx == 0 {
-        if let Some(reason) = check_container_codec_compat(
-            &video_opt.format,
-            &video_opt.vcodec,
-            &video_opt.acodec,
-            vi,
-        ) {
+        let vc = if video_opt.vcodec.eq_ignore_ascii_case("auto") {
+            auto_codecs_for_container(&video_opt.format).0
+        } else {
+            video_opt.vcodec.as_str()
+        };
+        let ac = if video_opt.acodec.eq_ignore_ascii_case("auto") {
+            auto_codecs_for_container(&video_opt.format).1
+        } else {
+            video_opt.acodec.as_str()
+        };
+        if let Some(reason) = check_container_codec_compat(&video_opt.format, vc, ac, vi) {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Error,
                 message: reason,
                 fix: Some(ValidationFix::AutoFixCodecs),
+            });
+        }
+        if video_opt.resolution == 7 && !is_valid_custom_res(&video_opt.custom_res) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Độ phân giải tùy chỉnh không hợp lệ (ví dụ: 1280x720 hoặc 1080x-2).".into()
+                } else {
+                    "Invalid custom resolution (e.g. 1280x720 or 1080x-2).".into()
+                },
+                fix: None,
+            });
+        }
+        if !is_valid_crop_expr(&video_opt.crop) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Thông số Crop không hợp lệ (dùng w:h hoặc w:h:x:y, tối thiểu 16px).".into()
+                } else {
+                    "Invalid Crop expression (expected w:h or w:h:x:y with >= 16px).".into()
+                },
+                fix: None,
             });
         }
     }
@@ -1524,7 +2150,7 @@ pub fn validate_conversion_plan(
             } else {
                 "mp4"
             };
-            let audio_merge = matches!(merge_ext, "mp3" | "m4a" | "wav" | "flac");
+            let audio_merge = matches!(merge_ext, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus");
             if !audio_merge && audio_only > 0 && videos > 0 {
                 issues.push(ValidationIssue {
                     severity: ValidationSeverity::Error,
@@ -1609,10 +2235,20 @@ pub fn validate_conversion_plan(
     if !developer_mode
         && !matches!(
             simple_task,
-            SimpleTask::MergeVideos | SimpleTask::CaptureThumb
+            SimpleTask::MergeVideos | SimpleTask::CaptureThumb | SimpleTask::CompressImage
         )
     {
         if let Some(msg) = check_trim(&simple_extra.trim_start, &simple_extra.trim_end) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: msg,
+                fix: None,
+            });
+        }
+    }
+
+    if developer_mode && dev_tab_idx == 0 {
+        if let Some(msg) = check_trim(&video_opt.trim_start, &video_opt.trim_end) {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Error,
                 message: msg,
@@ -1631,16 +2267,52 @@ pub fn validate_conversion_plan(
         }
     }
 
-    if developer_mode && dev_tab_idx == 4 && sub_opt.sub_mode == 0 && !sub_opt.img_enabled && !sub_opt.txt_enabled {
-        issues.push(ValidationIssue {
-            severity: ValidationSeverity::Error,
-            message: if vi {
-                "Chưa bật phụ đề, logo ảnh hoặc watermark chữ nào.".into()
-            } else {
-                "Enable at least one subtitle or watermark option.".into()
-            },
-            fix: None,
-        });
+    if developer_mode && dev_tab_idx == 4 {
+        if sub_opt.sub_mode == 0 && !sub_opt.img_enabled && !sub_opt.txt_enabled {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                message: if vi {
+                    "Chưa bật phụ đề, logo ảnh hoặc watermark chữ nào.".into()
+                } else {
+                    "Enable at least one subtitle or watermark option.".into()
+                },
+                fix: None,
+            });
+        } else {
+            if sub_opt.sub_mode > 0 && sub_opt.sub_path.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    message: if vi {
+                        "Đã bật phụ đề nhưng chưa chọn tệp .srt / .ass.".into()
+                    } else {
+                        "Subtitle mode is enabled without a subtitle file (.srt / .ass).".into()
+                    },
+                    fix: None,
+                });
+            }
+            if sub_opt.img_enabled && sub_opt.img_path.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    message: if vi {
+                        "Đã bật Logo ảnh nhưng chưa chọn tệp ảnh PNG/JPG.".into()
+                    } else {
+                        "Image watermark is enabled without a logo image file.".into()
+                    },
+                    fix: None,
+                });
+            }
+            if sub_opt.txt_enabled && sub_opt.txt_content.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    message: if vi {
+                        "Đã bật Watermark chữ nhưng nội dung đang trống.".into()
+                    } else {
+                        "Text watermark is enabled with empty text.".into()
+                    },
+                    fix: None,
+                });
+            }
+        }
     }
 
     if developer_mode && dev_tab_idx == 5 {
@@ -1721,9 +2393,359 @@ mod tests {
     }
 
     #[test]
+    fn validates_video_pro_trim_custom_res_crop_and_subwm_missing_paths() {
+        let mut extra = SimpleExtraOptions::default();
+        let mut v = VideoProOptions::default();
+        let a = AudioProOptions::default();
+        let m = MergeProOptions::default();
+        let mut s = SubWmOptions::default();
+
+        v.trim_start = "20".into();
+        v.trim_end = "10".into();
+        v.resolution = 7;
+        v.custom_res = "invalid".into();
+        v.crop = "badcrop".into();
+        let issues = validate_conversion_plan(
+            "en",
+            true,
+            &[PathBuf::from("clip.mp4")],
+            SimpleTask::VideoMp4,
+            &extra,
+            0,
+            &v,
+            &a,
+            &m,
+            &s,
+            "",
+        );
+        assert_eq!(issues.len(), 3);
+
+        // Missing BGM file blocks ReplaceBgm
+        extra.bgm_path = String::new();
+        let bgm_issues = validate_conversion_plan(
+            "en",
+            false,
+            &[PathBuf::from("clip.mp4")],
+            SimpleTask::ReplaceBgm,
+            &extra,
+            0,
+            &v,
+            &a,
+            &m,
+            &s,
+            "",
+        );
+        assert!(bgm_issues.iter().any(|i| i.severity == ValidationSeverity::Error));
+
+        // SubWm enabled options with missing paths
+        s.sub_mode = 1;
+        s.img_enabled = true;
+        s.txt_enabled = true;
+        s.txt_content = "   ".into();
+        let sw_issues = validate_conversion_plan(
+            "en",
+            true,
+            &[PathBuf::from("clip.mp4")],
+            SimpleTask::VideoMp4,
+            &extra,
+            4,
+            &v,
+            &a,
+            &m,
+            &s,
+            "",
+        );
+        assert_eq!(sw_issues.len(), 3);
+    }
+
+    #[test]
+    fn compress_image_uses_png_codec_for_png_and_applies_crop() {
+        let mut extra = SimpleExtraOptions::default();
+        extra.image_format = "png".into();
+        extra.crop = "400:300:10:10".into();
+        let args = build_simple_args(
+            Path::new("photo.jpg"),
+            Path::new("photo.png"),
+            SimpleTask::CompressImage,
+            SimpleQuality::Balanced,
+            &extra,
+            None,
+            GpuAccel::Cpu,
+        );
+        assert!(args.windows(2).any(|w| w == ["-c:v", "png"]));
+        assert!(!args.iter().any(|a| a == "libwebp"));
+        assert!(args.windows(2).any(|w| w == ["-vf", "crop=400:300:10:10"]));
+    }
+
+    #[test]
+    fn mute_video_with_vf_reencodes_instead_of_copy_and_threads_apply_before_output() {
+        let mut extra = SimpleExtraOptions::default();
+        extra.crop = "640:360:0:0".into();
+        let args = build_simple_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            SimpleTask::MuteVideo,
+            SimpleQuality::Balanced,
+            &extra,
+            Some(10.0),
+            GpuAccel::Cpu,
+        );
+        assert!(args.iter().any(|a| a == "-vf"));
+        assert!(!args.windows(2).any(|w| w == ["-c:v", "copy"]));
+
+        let threaded = apply_cpu_threads_to_args(&args, 4);
+        assert_eq!(&threaded[..2], &["-threads", "4"]);
+        let out_pos = threaded.iter().position(|a| a == "out.mp4").unwrap();
+        assert_eq!(&threaded[out_pos - 2..out_pos], &["-threads", "4"]);
+    }
+
+    #[test]
+    fn target_size_respects_speed_factor_and_doubles_bufsize() {
+        let mut extra = SimpleExtraOptions::default();
+        extra.target_mb = 10;
+        extra.speed = 2.0;
+        extra.crop = "640:360:0:0".into();
+        let args = build_simple_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            SimpleTask::TargetSize,
+            SimpleQuality::Balanced,
+            &extra,
+            Some(60.0),
+            GpuAccel::Cpu,
+        );
+        let bv_pos = args.iter().position(|a| a == "-b:v").unwrap();
+        let buf_pos = args.iter().position(|a| a == "-bufsize").unwrap();
+        let bv_num: u32 = args[bv_pos + 1].trim_end_matches('k').parse().unwrap();
+        let buf_num: u32 = args[buf_pos + 1].trim_end_matches('k').parse().unwrap();
+        // 60s at 2x speed -> 30s effective -> much higher bitrate than 60s
+        assert!(bv_num > 2000);
+        assert_eq!(buf_num, bv_num * 2);
+        assert!(args.iter().any(|a| a == "-vf"));
+    }
+
+    #[test]
+    fn video_pro_handles_auto_codecs_and_zero_speed_safely() {
+        let mut opt = VideoProOptions::default();
+        opt.format = "webm".into();
+        opt.vcodec = "auto".into();
+        opt.acodec = "auto".into();
+        opt.speed = 0.0; // must clamp to 0.25 without div0/loop
+        let args = build_video_pro_args(
+            Path::new("in.mp4"),
+            Path::new("out.webm"),
+            &opt,
+            GpuAccel::Cpu,
+            true,
+        );
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        assert!(args.iter().any(|a| a.contains("setpts=PTS/0.2500")));
+    }
+
+    #[test]
     fn target_bitrate_calculation_is_bounded() {
         let kbps = calculate_target_video_bitrate_kbps(8, 60.0, 96);
         assert!(kbps > 900 && kbps < 1050);
         assert_eq!(calculate_target_video_bitrate_kbps(1, 3600.0, 128), 150);
+    }
+
+    #[test]
+    fn end_to_end_real_ffmpeg_execution_across_modes() {
+        let Some(ff) = crate::hardware::find_ffmpeg("", crate::config::RuntimeMode::Portable) else {
+            return;
+        };
+        let work = std::env::temp_dir().join(format!("ffstudio_e2e_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).unwrap();
+
+        let in_mp4 = work.join("sample.mp4");
+        let in_mp3 = work.join("bgm.mp3");
+        let in_png = work.join("logo.png");
+        let in_srt = work.join("subs.srt");
+
+        let mk_vid = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=1.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&in_mp4)
+            .status()
+            .unwrap();
+        assert!(mk_vid.success(), "failed to synthesize sample.mp4");
+
+        let mk_aud = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=523:duration=1.5",
+                "-c:a", "libmp3lame",
+            ])
+            .arg(&in_mp3)
+            .status()
+            .unwrap();
+        assert!(mk_aud.success(), "failed to synthesize bgm.mp3");
+
+        let mk_png = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:size=128x64:d=0.1",
+                "-frames:v", "1",
+            ])
+            .arg(&in_png)
+            .status()
+            .unwrap();
+        assert!(mk_png.success(), "failed to synthesize logo.png");
+
+        std::fs::write(&in_srt, "1\n00:00:00,000 --> 00:00:01,200\nHello FFmpeg Studio\n").unwrap();
+
+        let run_ok = |label: &str, args: Vec<String>, expected_out: &Path| {
+            let threaded = apply_cpu_threads_to_args(&args, 2);
+            let out = Command::new(&ff).args(&threaded).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} failed (code {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let sz = std::fs::metadata(expected_out).map(|m| m.len()).unwrap_or(0);
+            assert!(sz > 0, "{label} produced empty output file");
+        };
+
+        // 1. Simple VideoMp4 + crop + loudnorm + watermark
+        let mut s_opt = SimpleExtraOptions::default();
+        s_opt.crop = "320:240:10:10".into();
+        s_opt.speed = 1.5;
+        s_opt.loudnorm = true;
+        s_opt.watermark_text = "ManhLuu:50%!".into();
+        let out_mp4 = work.join("out_simple.mp4");
+        run_ok(
+            "Simple VideoMp4",
+            build_simple_args(&in_mp4, &out_mp4, SimpleTask::VideoMp4, SimpleQuality::Light, &s_opt, Some(1.5), GpuAccel::Cpu),
+            &out_mp4,
+        );
+
+        // 2. ExtractAudio (MP3 + FLAC)
+        let a_opt = SimpleExtraOptions::default();
+        let out_mp3 = work.join("out_audio.mp3");
+        run_ok(
+            "ExtractAudio MP3",
+            build_simple_args(&in_mp4, &out_mp3, SimpleTask::ExtractAudio, SimpleQuality::Balanced, &a_opt, Some(1.5), GpuAccel::Cpu),
+            &out_mp3,
+        );
+        let out_flac = work.join("out_audio.flac");
+        run_ok(
+            "ExtractAudio FLAC",
+            build_simple_args(&in_mp4, &out_flac, SimpleTask::ExtractAudio, SimpleQuality::High, &a_opt, Some(1.5), GpuAccel::Cpu),
+            &out_flac,
+        );
+
+        // 3. MakeGif + TargetSize + MuteVideo + CaptureThumb
+        let out_gif = work.join("out.gif");
+        run_ok(
+            "MakeGif",
+            build_simple_args(&in_mp4, &out_gif, SimpleTask::MakeGif, SimpleQuality::Light, &s_opt, Some(1.5), GpuAccel::Cpu),
+            &out_gif,
+        );
+        let out_target = work.join("out_target.mp4");
+        run_ok(
+            "TargetSize",
+            build_simple_args(&in_mp4, &out_target, SimpleTask::TargetSize, SimpleQuality::Balanced, &s_opt, Some(1.5), GpuAccel::Cpu),
+            &out_target,
+        );
+        let out_mute = work.join("out_mute.mp4");
+        run_ok(
+            "MuteVideo",
+            build_simple_args(&in_mp4, &out_mute, SimpleTask::MuteVideo, SimpleQuality::Balanced, &s_opt, Some(1.5), GpuAccel::Cpu),
+            &out_mute,
+        );
+        let mut thumb_opt = SimpleExtraOptions::default();
+        thumb_opt.thumb_time = "00:00:00.50".into();
+        let out_thumb = work.join("thumb.jpg");
+        run_ok(
+            "CaptureThumb",
+            build_simple_args(&in_mp4, &out_thumb, SimpleTask::CaptureThumb, SimpleQuality::Balanced, &thumb_opt, Some(1.5), GpuAccel::Cpu),
+            &out_thumb,
+        );
+
+        // 4. CompressImage PNG & WebP & JPG
+        for (fmt, fname) in [("png", "img.png"), ("webp", "img.webp"), ("jpg", "img.jpg")] {
+            let mut im_opt = SimpleExtraOptions::default();
+            im_opt.image_format = fmt.into();
+            im_opt.crop = "64:32:0:0".into();
+            let out_im = work.join(fname);
+            run_ok(
+                &format!("CompressImage {fmt}"),
+                build_simple_args(&in_png, &out_im, SimpleTask::CompressImage, SimpleQuality::Balanced, &im_opt, None, GpuAccel::Cpu),
+                &out_im,
+            );
+        }
+
+        // 5. ReplaceBgm (mix + crop)
+        let mut bgm_opt = SimpleExtraOptions::default();
+        bgm_opt.bgm_path = in_mp3.to_string_lossy().into_owned();
+        bgm_opt.bgm_mix = true;
+        bgm_opt.bgm_vol_pct = 75;
+        bgm_opt.crop = "480:320:0:0".into();
+        let out_bgm = work.join("out_bgm.mp4");
+        run_ok(
+            "ReplaceBgm Mix",
+            build_simple_args(&in_mp4, &out_bgm, SimpleTask::ReplaceBgm, SimpleQuality::Balanced, &bgm_opt, Some(1.5), GpuAccel::Cpu),
+            &out_bgm,
+        );
+
+        // 6. VideoPro (custom_res + auto codecs + reverse + speed)
+        let mut vp = VideoProOptions::default();
+        vp.format = "mp4".into();
+        vp.vcodec = "auto".into();
+        vp.acodec = "auto".into();
+        vp.resolution = 7;
+        vp.custom_res = "320x180".into();
+        vp.preset = "ultrafast".into();
+        vp.speed = 1.25;
+        vp.reverse = true;
+        let out_vpro = work.join("out_vpro.mp4");
+        run_ok("VideoPro", build_video_pro_args(&in_mp4, &out_vpro, &vp, GpuAccel::Cpu, true), &out_vpro);
+
+        // 7. SubWm (hardsub + drawtext + PNG overlay)
+        let mut sw = SubWmOptions::default();
+        sw.sub_mode = 1;
+        sw.sub_path = in_srt.to_string_lossy().into_owned();
+        sw.txt_enabled = true;
+        sw.txt_content = "Demo: 100%".into();
+        sw.img_enabled = true;
+        sw.img_path = in_png.to_string_lossy().into_owned();
+        let out_sw = work.join("out_subwm.mp4");
+        run_ok("SubWm", build_subwm_args(&in_mp4, &out_sw, &sw, true), &out_sw);
+
+        // 8. Merge via spawn_batch_runner & verify temp cleanup
+        let out_merged = work.join("merged.mp4");
+        let job = build_merge_job(&[in_mp4.clone(), in_mp4.clone()], &out_merged, false, "mp4", true).unwrap();
+        let tmp_list = job.temp_files[0].clone();
+        assert!(tmp_list.exists());
+        let rx = spawn_batch_runner(
+            ff.clone(),
+            vec![job],
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            2,
+            0,
+        );
+        let mut finished_ok = false;
+        while let Ok(ev) = rx.recv() {
+            if let RunnerEvent::AllFinished { ok_count, fail_count, cancelled } = ev {
+                assert_eq!(ok_count, 1);
+                assert_eq!(fail_count, 0);
+                assert!(!cancelled);
+                finished_ok = true;
+                break;
+            }
+        }
+        assert!(finished_ok);
+        assert!(out_merged.is_file());
+        assert!(!tmp_list.exists(), "temp concat file must be cleaned up");
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-studio-manhluu"
-version = "2.3.0"
+version = "3.0.0"
 dependencies = [
  "directories",
  "eframe",
@@ -901,6 +901,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "uuid",
+ "windows-sys 0.52.0",
  "winres",
 ]
 

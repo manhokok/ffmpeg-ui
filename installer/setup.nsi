@@ -8,10 +8,10 @@ Unicode true
 !include "MUI2.nsh"
 
 !define APP_NAME "FFmpeg Studio"
-!define APP_VERSION "2.3.0"
+!define APP_VERSION "3.0.0"
 !define APP_PUBLISHER "ManhLuu"
 !define APP_EXE "FFmpegStudio.exe"
-!define APP_URL "https://github.com/manhokok"
+!define APP_URL "https://github.com/manhokok/ffmpeg-ui"
 !define APP_SCHOOL_URL "https://lic.edu.vn"
 !define APP_EMAIL "yanagifumimitsu@gmail.com"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FFmpegStudioManhLuu"
@@ -23,20 +23,20 @@ InstallDirRegKey HKCU "Software\ManhLuu\FFmpegStudio" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "2.3.0.0"
-VIAddVersionKey "ProductName" "FFmpeg Studio Installer (Open Source Rust Edition)"
+VIProductVersion "3.0.0.0"
+VIAddVersionKey "ProductName" "FFmpeg Studio v3.0.0 Installer (Open Source Rust NLE Edition)"
 VIAddVersionKey "CompanyName" "ManhLuu — Lop 06UDPM1, Truong Cao dang Ly Thai To (lic.edu.vn)"
-VIAddVersionKey "FileDescription" "Bo cai dat FFmpeg Studio Open Source by ManhLuu"
+VIAddVersionKey "FileDescription" "Bo cai dat FFmpeg Studio v3.0.0 Open Source by ManhLuu"
 VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ManhLuu (06UDPM1 - lic.edu.vn) - MIT Open Source"
-VIAddVersionKey "Comments" "GitHub: https://github.com/manhokok | School: https://lic.edu.vn | Telegram: @FumiMitsu | PayPal: @yanagifumimitsu"
-VIAddVersionKey "FileVersion" "2.3.0.0"
-VIAddVersionKey "ProductVersion" "2.3.0.0"
+VIAddVersionKey "Comments" "GitHub: https://github.com/manhokok/ffmpeg-ui | School: https://lic.edu.vn | Telegram: @FumiMitsu | PayPal: @yanagifumimitsu"
+VIAddVersionKey "FileVersion" "3.0.0.0"
+VIAddVersionKey "ProductVersion" "3.0.0.0"
 
 !define MUI_ICON "..\assets\app_icon.ico"
 !define MUI_UNICON "..\assets\app_icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Chao mung den voi ${APP_NAME} ${APP_VERSION} (${APP_PUBLISHER})"
-!define MUI_WELCOMEPAGE_TEXT "Phan mem ma nguon mo 100% (MIT License) viet bang Rust.$\r$\nTu dong phat hien & cai dat FFmpeg 1-Click, canh bao sai dinh dang/codec thong minh, ho tro 6 ngon ngu.$\r$\n$\r$\nTac gia: ManhLuu — Sinh vien lop 06UDPM1, Truong Cao dang Ly Thai To$\r$\nWebsite truong: https://lic.edu.vn$\r$\nGitHub Open Source: https://github.com/manhokok$\r$\nGmail: yanagifumimitsu@gmail.com | Telegram: @FumiMitsu | PayPal: @yanagifumimitsu"
+!define MUI_WELCOMEPAGE_TEXT "Phan mem ma nguon mo 100% (MIT License) viet bang Rust.$\r$\nHo tro Preset thong minh (TikTok/YouTube/Discord/WebP/AVIF/GIF HQ), Cat sieu toc (-c copy), Xoa Metadata, Loc on/Loudnorm, Eco Mode, Auto-Updater & Menu chuot phai Windows.$\r$\n$\r$\nTac gia: ManhLuu — Sinh vien lop 06UDPM1, Truong Cao dang Ly Thai To$\r$\nWebsite truong: https://lic.edu.vn$\r$\nGitHub Open Source: https://github.com/manhokok$\r$\nGmail: yanagifumimitsu@gmail.com | Telegram: @FumiMitsu | PayPal: @yanagifumimitsu"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Mo ${APP_NAME} ngay bay gio"
 
@@ -80,7 +80,7 @@ Section "Tao bieu tuong tren Desktop" SecDesktop
 SectionEnd
 
 Section "Them vao menu chuot phai Windows Explorer" SecContext
-  WriteRegStr HKCU "Software\Classes\*\shell\FFmpegStudioManhLuu" "" "Chuyen doi bang FFmpeg Studio (ManhLuu)"
+  WriteRegStr HKCU "Software\Classes\*\shell\FFmpegStudioManhLuu" "" "Mo nhanh bang FFmpeg Studio (ManhLuu)"
   WriteRegStr HKCU "Software\Classes\*\shell\FFmpegStudioManhLuu" "Icon" "$INSTDIR\${APP_EXE}"
   WriteRegStr HKCU "Software\Classes\*\shell\FFmpegStudioManhLuu\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
 SectionEnd
