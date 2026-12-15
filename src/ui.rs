@@ -17,8 +17,9 @@ use crate::i18n::{tr, LANGUAGES};
 use crate::preview::{
     self, CropAspect, CropRectNorm, PreviewFrameResult,
 };
+use crate::theme::{self, StudioPalette};
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{
@@ -42,7 +43,9 @@ struct QueueItem {
     media_info: Option<MediaInfo>,
     custom_output: Option<PathBuf>,
     last_output: Option<PathBuf>,
+    output_bytes: Option<u64>,
     status: String,
+    checked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +120,13 @@ pub struct FFmpegStudioApp {
     install_progress: f32,
     install_status: String,
     install_rx: Option<mpsc::Receiver<InstallEvent>>,
+    install_cancel_flag: Arc<AtomicBool>,
+
+    media_probe_rx: Option<mpsc::Receiver<(PathBuf, MediaInfo)>>,
+    waveform_cache: HashMap<PathBuf, Vec<f32>>,
+    waveform_rx: Option<mpsc::Receiver<(PathBuf, Vec<f32>)>>,
+    cropdetect_rx: Option<mpsc::Receiver<Option<(u32, u32, u32, u32)>>>,
+    cropdetect_running: bool,
 
     items: Vec<QueueItem>,
     selected_idx: Option<usize>,
@@ -178,6 +188,10 @@ pub struct FFmpegStudioApp {
     settings_tab: SettingsTab,
     settings_demo_split: f32,
     show_logs_panel: bool,
+    show_watermark_bar: bool,
+    show_cmd_palette: bool,
+    cmd_palette_query: String,
+    show_shortcuts_modal: bool,
     last_applied_theme: Option<AppTheme>,
     toast_msg: String,
     toast_until: Option<Instant>,
@@ -186,10 +200,13 @@ pub struct FFmpegStudioApp {
     app_icon_tex: Option<egui::TextureHandle>,
     bg_tex: Option<egui::TextureHandle>,
     bg_loaded_path: String,
+    bg_loaded_blur: f32,
     bg_error: String,
 
     running: bool,
     is_merge_batch: bool,
+    job_item_indices: Vec<usize>,
+    run_started_at: Option<Instant>,
     progress_pct: f32,
     speed_label: String,
     status_line: String,
@@ -229,6 +246,22 @@ impl FFmpegStudioApp {
 
         let mut video_opt = VideoProOptions::default();
         video_opt.gpu_mode = cfg.default_gpu_accel;
+        video_opt.watermark_pos = cfg.watermark_pos;
+        video_opt.watermark_size = cfg.watermark_size;
+        video_opt.watermark_color = cfg.watermark_color.clone();
+        video_opt.watermark_opacity = cfg.watermark_opacity;
+
+        let mut simple_extra = SimpleExtraOptions::default();
+        simple_extra.watermark_pos = cfg.watermark_pos;
+        simple_extra.watermark_size = cfg.watermark_size;
+        simple_extra.watermark_color = cfg.watermark_color.clone();
+        simple_extra.watermark_opacity = cfg.watermark_opacity;
+
+        let mut sub_opt = SubWmOptions::default();
+        sub_opt.txt_content = cfg.last_watermark_text.clone();
+        sub_opt.txt_pos = cfg.watermark_pos;
+        sub_opt.txt_size = cfg.watermark_size;
+        sub_opt.txt_color = cfg.watermark_color.clone();
 
         let now = Instant::now();
         let mut app = Self {
@@ -244,19 +277,25 @@ impl FFmpegStudioApp {
             install_progress: 0.0,
             install_status: String::new(),
             install_rx: None,
+            install_cancel_flag: Arc::new(AtomicBool::new(false)),
+            media_probe_rx: None,
+            waveform_cache: HashMap::new(),
+            waveform_rx: None,
+            cropdetect_rx: None,
+            cropdetect_running: false,
             items: Vec::new(),
             selected_idx: None,
             left_tab: LeftTab::Media,
             simple_inspector_tab: SimpleInspectorTab::Format,
             simple_task: SimpleTask::VideoMp4,
             simple_quality: SimpleQuality::Balanced,
-            simple_extra: SimpleExtraOptions::default(),
+            simple_extra,
             dev_tab: DevTab::Video,
             video_opt,
             audio_opt: AudioProOptions::default(),
             gif_opt: GifProOptions::default(),
             merge_opt: MergeProOptions::default(),
-            sub_opt: SubWmOptions::default(),
+            sub_opt,
             custom_args: "-i {in} -c:v libx264 -crf 23 -c:a aac {out}".to_string(),
             custom_ext: "mp4".to_string(),
             preview_raw_rgba: Vec::new(),
@@ -294,6 +333,10 @@ impl FFmpegStudioApp {
             settings_tab: SettingsTab::General,
             settings_demo_split: 0.5,
             show_logs_panel: false,
+            show_watermark_bar: false,
+            show_cmd_palette: false,
+            cmd_palette_query: String::new(),
+            show_shortcuts_modal: false,
             last_applied_theme: None,
             toast_msg: String::new(),
             toast_until: None,
@@ -301,9 +344,12 @@ impl FFmpegStudioApp {
             app_icon_tex: None,
             bg_tex: None,
             bg_loaded_path: String::new(),
+            bg_loaded_blur: -1.0,
             bg_error: String::new(),
             running: false,
             is_merge_batch: false,
+            job_item_indices: Vec::new(),
+            run_started_at: None,
             progress_pct: 0.0,
             speed_label: String::new(),
             status_line: String::new(),
@@ -689,6 +735,7 @@ impl FFmpegStudioApp {
             7 => SimpleTask::MergeVideos,
             8 => SimpleTask::CompressImage,
             9 => SimpleTask::ReplaceBgm,
+            10 => SimpleTask::SplitVideo,
             _ => SimpleTask::VideoMp4,
         };
         self.simple_quality = match p.simple_quality_idx {
@@ -738,6 +785,7 @@ impl FFmpegStudioApp {
             SimpleTask::MergeVideos => 7,
             SimpleTask::CompressImage => 8,
             SimpleTask::ReplaceBgm => 9,
+            SimpleTask::SplitVideo => 10,
         };
         let simple_quality_idx = match self.simple_quality {
             SimpleQuality::Light => 0,
@@ -781,10 +829,91 @@ impl FFmpegStudioApp {
         if self.installing_ffmpeg {
             return;
         }
+        self.install_cancel_flag.store(false, Ordering::Relaxed);
         self.installing_ffmpeg = true;
-        self.install_progress = 0.08;
+        self.install_progress = 0.05;
         self.install_status = tr(&self.cfg.lang, "ffmpeg_installing").to_string();
-        self.install_rx = Some(hardware::spawn_ffmpeg_installer(self.mode));
+        self.install_rx = Some(hardware::spawn_ffmpeg_installer(
+            self.mode,
+            Arc::clone(&self.install_cancel_flag),
+        ));
+    }
+
+    fn cancel_auto_install_ffmpeg(&mut self) {
+        self.install_cancel_flag.store(true, Ordering::Relaxed);
+    }
+
+    fn sync_watermark_all(&mut self) {
+        let txt = self.simple_extra.watermark_text.clone();
+        let pos = self.simple_extra.watermark_pos;
+        let size = self.simple_extra.watermark_size;
+        let col = self.simple_extra.watermark_color.clone();
+        let op = self.simple_extra.watermark_opacity;
+
+        self.video_opt.watermark_text = txt.clone();
+        self.video_opt.watermark_pos = pos;
+        self.video_opt.watermark_size = size;
+        self.video_opt.watermark_color = col.clone();
+        self.video_opt.watermark_opacity = op;
+
+        self.sub_opt.txt_enabled = !txt.trim().is_empty();
+        self.sub_opt.txt_content = txt.clone();
+        self.sub_opt.txt_pos = pos;
+        self.sub_opt.txt_size = size;
+        self.sub_opt.txt_color = col.clone();
+
+        if !txt.trim().is_empty() {
+            self.cfg.last_watermark_text = txt;
+            self.draft_cfg.last_watermark_text = self.cfg.last_watermark_text.clone();
+            self.simple_extra.lossless_trim = false;
+            self.video_opt.lossless_trim = false;
+        }
+        self.cfg.watermark_pos = pos;
+        self.cfg.watermark_size = size;
+        self.cfg.watermark_color = col;
+        self.cfg.watermark_opacity = op;
+    }
+
+    fn request_waveform_for_selected(&mut self) {
+        if !self.ffmpeg_found || self.cfg.ffmpeg_path.trim().is_empty() {
+            return;
+        }
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        if ffmpeg_engine::detect_media_kind(&item.path) != MediaKind::Audio {
+            return;
+        }
+        if self.waveform_cache.contains_key(&item.path) {
+            return;
+        }
+        self.waveform_rx = Some(hardware::spawn_waveform_extractor(
+            PathBuf::from(self.cfg.ffmpeg_path.trim()),
+            item.path.clone(),
+            72,
+        ));
+    }
+
+    fn trigger_auto_crop(&mut self) {
+        if self.cropdetect_running || !self.ffmpeg_found || self.cfg.ffmpeg_path.trim().is_empty() {
+            return;
+        }
+        let Some(path) = self.selected_item().map(|i| i.path.clone()) else {
+            return;
+        };
+        if ffmpeg_engine::detect_media_kind(&path) != MediaKind::Video {
+            return;
+        }
+        self.cropdetect_running = true;
+        self.cropdetect_rx = Some(hardware::spawn_cropdetect(
+            PathBuf::from(self.cfg.ffmpeg_path.trim()),
+            path,
+            self.playhead_sec,
+        ));
+    }
+
+    fn checked_count(&self) -> usize {
+        self.items.iter().filter(|i| i.checked).count()
     }
 
     fn pick_ffmpeg_exe(&mut self, update_draft: bool) {
@@ -816,41 +945,19 @@ impl FFmpegStudioApp {
     }
 
     fn accent_color(theme: AppTheme) -> egui::Color32 {
-        match theme {
-            AppTheme::Light => egui::Color32::from_rgb(29, 78, 216),
-            AppTheme::Dark => egui::Color32::from_rgb(59, 130, 246),
-            AppTheme::Ocean => egui::Color32::from_rgb(14, 116, 144),
-            AppTheme::Sakura => egui::Color32::from_rgb(190, 24, 93),
-        }
+        StudioPalette::for_theme(theme, false).accent
     }
 
     fn card_fill(theme: AppTheme, has_bg: bool) -> egui::Color32 {
-        let a = if has_bg { 222 } else { 255 };
-        match theme {
-            AppTheme::Light => egui::Color32::from_rgba_unmultiplied(255, 255, 255, a),
-            AppTheme::Dark => egui::Color32::from_rgba_unmultiplied(18, 24, 38, a),
-            AppTheme::Ocean => egui::Color32::from_rgba_unmultiplied(245, 252, 254, a),
-            AppTheme::Sakura => egui::Color32::from_rgba_unmultiplied(255, 250, 253, a),
-        }
+        StudioPalette::for_theme(theme, has_bg).card_bg
     }
 
     fn subtle_fill(theme: AppTheme) -> egui::Color32 {
-        match theme {
-            AppTheme::Light => egui::Color32::from_rgb(241, 245, 249),
-            AppTheme::Dark => egui::Color32::from_rgb(27, 36, 56),
-            AppTheme::Ocean => egui::Color32::from_rgb(225, 242, 247),
-            AppTheme::Sakura => egui::Color32::from_rgb(250, 236, 243),
-        }
+        StudioPalette::for_theme(theme, false).subtle_bg
     }
 
     fn card_stroke(theme: AppTheme) -> egui::Stroke {
-        let color = match theme {
-            AppTheme::Light => egui::Color32::from_rgb(215, 224, 236),
-            AppTheme::Dark => egui::Color32::from_rgb(42, 54, 77),
-            AppTheme::Ocean => egui::Color32::from_rgb(180, 216, 226),
-            AppTheme::Sakura => egui::Color32::from_rgb(228, 195, 211),
-        };
-        egui::Stroke::new(1.0_f32, color)
+        StudioPalette::for_theme(theme, false).stroke()
     }
 
     fn ensure_app_icon_texture(&mut self, ctx: &egui::Context) {
@@ -868,10 +975,12 @@ impl FFmpegStudioApp {
 
     fn sync_wallpaper_texture(&mut self, ctx: &egui::Context) {
         let wanted = self.active_cfg().bg_image_path.trim().to_string();
-        if wanted == self.bg_loaded_path {
+        let wanted_blur = self.active_cfg().bg_blur_px.clamp(0.0, 24.0);
+        if wanted == self.bg_loaded_path && (wanted_blur - self.bg_loaded_blur).abs() < 0.5 {
             return;
         }
         self.bg_loaded_path = wanted.clone();
+        self.bg_loaded_blur = wanted_blur;
         self.bg_error.clear();
         if wanted.is_empty() {
             self.bg_tex = None;
@@ -879,11 +988,16 @@ impl FFmpegStudioApp {
         }
         match image::open(&wanted) {
             Ok(img) => {
-                let img = if img.width() > 1920 || img.height() > 1080 {
-                    img.thumbnail(1920, 1080)
+                // Downscale further when blurring so live slider dragging stays fast
+                let (max_w, max_h) = if wanted_blur >= 1.0 { (960, 540) } else { (1920, 1080) };
+                let mut img = if img.width() > max_w || img.height() > max_h {
+                    img.thumbnail(max_w, max_h)
                 } else {
                     img
                 };
+                if wanted_blur >= 0.5 {
+                    img = img.blur(wanted_blur * 0.45);
+                }
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -903,26 +1017,24 @@ impl FFmpegStudioApp {
         }
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let status = tr(&self.cfg.lang, "waiting").to_string();
-        let ff_opt = if self.ffmpeg_found && !self.cfg.ffmpeg_path.is_empty() {
-            Some(PathBuf::from(&self.cfg.ffmpeg_path))
-        } else {
-            None
-        };
-        let media_info = hardware::probe_media_info(ff_opt.as_deref(), &path);
         self.items.push(QueueItem {
             path,
             size_bytes,
-            media_info,
+            media_info: None,
             custom_output: None,
             last_output: None,
+            output_bytes: None,
             status,
+            checked: true,
         });
         if self.selected_idx.is_none() {
             self.selected_idx = Some(0);
             self.playhead_sec = 0.0;
             self.sync_natural_dims_from_selected();
             self.request_preview_frame(true);
+            self.request_waveform_for_selected();
         }
+        self.probe_missing_items();
     }
 
     fn add_folder(&mut self, dir: &Path) {
@@ -939,8 +1051,34 @@ impl FFmpegStudioApp {
                 })
                 .collect();
             found.sort();
+            let status = tr(&self.cfg.lang, "waiting").to_string();
+            let mut added = false;
             for p in found {
-                self.add_file(p);
+                if self.items.iter().any(|x| x.path == p) {
+                    continue;
+                }
+                let size_bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                self.items.push(QueueItem {
+                    path: p,
+                    size_bytes,
+                    media_info: None,
+                    custom_output: None,
+                    last_output: None,
+                    output_bytes: None,
+                    status: status.clone(),
+                    checked: true,
+                });
+                added = true;
+            }
+            if added {
+                if self.selected_idx.is_none() && !self.items.is_empty() {
+                    self.selected_idx = Some(0);
+                    self.playhead_sec = 0.0;
+                    self.sync_natural_dims_from_selected();
+                    self.request_preview_frame(true);
+                    self.request_waveform_for_selected();
+                }
+                self.probe_missing_items();
             }
         }
     }
@@ -949,16 +1087,17 @@ impl FFmpegStudioApp {
         if !self.ffmpeg_found || self.cfg.ffmpeg_path.is_empty() {
             return;
         }
+        let missing: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|i| i.media_info.is_none())
+            .map(|i| i.path.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
         let ff = PathBuf::from(&self.cfg.ffmpeg_path);
-        for item in &mut self.items {
-            if item.media_info.is_none() {
-                item.media_info = hardware::probe_media_info(Some(&ff), &item.path);
-            }
-        }
-        self.sync_natural_dims_from_selected();
-        if !self.items.is_empty() && self.preview_orig_tex.is_none() {
-            self.request_preview_frame(true);
-        }
+        self.media_probe_rx = Some(hardware::spawn_media_probe_batch(ff, missing));
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -967,49 +1106,7 @@ impl FFmpegStudioApp {
             return;
         }
         self.last_applied_theme = Some(theme);
-        let accent = Self::accent_color(theme);
-        let mut visuals = match theme {
-            AppTheme::Dark => egui::Visuals::dark(),
-            _ => egui::Visuals::light(),
-        };
-        visuals.selection.bg_fill = accent;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-        visuals.hyperlink_color = accent;
-        visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
-        visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
-        visuals.widgets.active.rounding = egui::Rounding::same(8.0);
-        visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
-        visuals.window_rounding = egui::Rounding::same(14.0);
-
-        match theme {
-            AppTheme::Light => {
-                visuals.panel_fill = egui::Color32::from_rgb(238, 242, 247);
-                visuals.window_fill = egui::Color32::from_rgb(255, 255, 255);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(15, 23, 42));
-            }
-            AppTheme::Dark => {
-                visuals.panel_fill = egui::Color32::from_rgb(10, 14, 24);
-                visuals.window_fill = egui::Color32::from_rgb(18, 24, 38);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(241, 245, 249));
-            }
-            AppTheme::Ocean => {
-                visuals.panel_fill = egui::Color32::from_rgb(227, 241, 245);
-                visuals.window_fill = egui::Color32::from_rgb(247, 252, 253);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(12, 45, 58));
-            }
-            AppTheme::Sakura => {
-                visuals.panel_fill = egui::Color32::from_rgb(249, 237, 242);
-                visuals.window_fill = egui::Color32::from_rgb(255, 250, 253);
-                visuals.override_text_color = Some(egui::Color32::from_rgb(56, 16, 36));
-            }
-        }
-        ctx.set_visuals(visuals);
-
-        let mut style = (*ctx.style()).clone();
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.item_spacing = egui::vec2(7.0, 6.0);
-        style.spacing.interact_size.y = 28.0;
-        ctx.set_style(style);
+        theme::apply_studio_visuals(ctx, theme);
     }
 
     fn resolve_output_path(&self, item: &QueueItem, ext: &str, used: &mut HashSet<PathBuf>) -> PathBuf {
@@ -1134,7 +1231,12 @@ impl FFmpegStudioApp {
     }
 
     fn compute_validation_issues(&self) -> Vec<ValidationIssue> {
-        let paths: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
+        let paths: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|i| i.checked)
+            .map(|i| i.path.clone())
+            .collect();
         let dev_idx = match self.dev_tab {
             DevTab::Video => 0,
             DevTab::Audio => 1,
@@ -1175,12 +1277,30 @@ impl FFmpegStudioApp {
                 self.merge_opt.reencode = true;
             }
             ValidationFix::RemoveInvalidFiles => {
-                self.items.retain(|item| {
-                    matches!(
-                        ffmpeg_engine::detect_media_kind(&item.path),
-                        MediaKind::Video | MediaKind::Audio | MediaKind::Image
-                    )
+                let allows_images = (!self.active_cfg().developer_mode
+                    && self.simple_task == SimpleTask::CompressImage)
+                    || (self.active_cfg().developer_mode && self.dev_tab == DevTab::Custom);
+                self.stop_playback();
+                self.items.retain(|item| match ffmpeg_engine::detect_media_kind(&item.path) {
+                    MediaKind::Video | MediaKind::Audio => true,
+                    MediaKind::Image => allows_images,
+                    MediaKind::Unsupported => false,
                 });
+                if self.items.is_empty() {
+                    self.selected_idx = None;
+                    self.preview_orig_tex = None;
+                    self.preview_edit_tex = None;
+                    self.preview_raw_rgba.clear();
+                    self.preview_loaded_path = None;
+                    self.preview_loaded_ts = -1.0;
+                    self.sync_natural_dims_from_selected();
+                } else {
+                    let cur = self.selected_idx.unwrap_or(0).min(self.items.len() - 1);
+                    self.selected_idx = Some(cur);
+                    self.playhead_sec = 0.0;
+                    self.sync_natural_dims_from_selected();
+                    self.request_preview_frame(true);
+                }
             }
         }
     }
@@ -1209,12 +1329,29 @@ impl FFmpegStudioApp {
             let _ = std::fs::create_dir_all(self.cfg.default_out_dir.trim());
         }
 
+        let checked_indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.checked)
+            .map(|(idx, _)| idx)
+            .collect();
+        if checked_indices.is_empty() {
+            self.status_line = if self.cfg.lang == "vi" {
+                "Hãy tích chọn ít nhất 1 tệp để chuyển đổi.".to_string()
+            } else {
+                "Select at least 1 file to convert.".to_string()
+            };
+            return;
+        }
+
         let eff_gpu = self.effective_gpu();
         let mut used_outputs: HashSet<PathBuf> = HashSet::new();
         let mut jobs = Vec::new();
         let is_merge_mode = (!self.cfg.developer_mode && self.simple_task == SimpleTask::MergeVideos)
             || (self.cfg.developer_mode && self.dev_tab == DevTab::Merge);
         self.is_merge_batch = is_merge_mode;
+        self.job_item_indices = checked_indices.clone();
 
         if is_merge_mode {
             let ext = if self.cfg.developer_mode {
@@ -1227,15 +1364,17 @@ impl FFmpegStudioApp {
             } else {
                 false
             };
-            let paths: Vec<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
-            let out = self.resolve_output_path(&self.items[0], ext, &mut used_outputs);
+            let paths: Vec<PathBuf> = checked_indices
+                .iter()
+                .map(|&idx| self.items[idx].path.clone())
+                .collect();
+            let out = self.resolve_output_path(&self.items[checked_indices[0]], ext, &mut used_outputs);
             if let Some(mut job) =
                 ffmpeg_engine::build_merge_job(&paths, &out, reencode, ext, self.cfg.overwrite)
             {
-                let total_dur: f64 = self
-                    .items
+                let total_dur: f64 = checked_indices
                     .iter()
-                    .filter_map(|it| it.media_info.as_ref().and_then(|m| m.duration_sec))
+                    .filter_map(|&idx| self.items[idx].media_info.as_ref().and_then(|m| m.duration_sec))
                     .sum();
                 if total_dur > 0.2 {
                     job.expected_duration_sec = Some(total_dur);
@@ -1250,16 +1389,18 @@ impl FFmpegStudioApp {
             let mut simple_extra = self.simple_extra.clone();
             simple_extra.overwrite = self.cfg.overwrite;
 
-            for item in &self.items {
+            for &item_idx in &checked_indices {
+                let item = &self.items[item_idx];
                 let probed_dur = item.media_info.as_ref().and_then(|m| m.duration_sec);
-                let (out, args, spd, exp_dur) = if !self.cfg.developer_mode {
+                let (out, args, fallback_args, spd, exp_dur) = if !self.cfg.developer_mode {
                     let ext = match self.simple_task {
                         SimpleTask::VideoMp4
                         | SimpleTask::CompressChat
                         | SimpleTask::TargetSize
                         | SimpleTask::MuteVideo
                         | SimpleTask::MergeVideos
-                        | SimpleTask::ReplaceBgm => "mp4",
+                        | SimpleTask::ReplaceBgm
+                        | SimpleTask::SplitVideo => "mp4",
                         SimpleTask::ExtractAudio => match self.simple_quality {
                             SimpleQuality::High | SimpleQuality::LosslessCopy => "flac",
                             _ => "mp3",
@@ -1268,7 +1409,14 @@ impl FFmpegStudioApp {
                         SimpleTask::CaptureThumb => "jpg",
                         SimpleTask::CompressImage => self.simple_extra.image_format.as_str(),
                     };
-                    let out = self.resolve_output_path(item, ext, &mut used_outputs);
+                    let out = if self.simple_task == SimpleTask::SplitVideo {
+                        let base = self.resolve_output_path(item, ext, &mut used_outputs);
+                        let dir = base.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                        let stem = item.path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+                        dir.join(format!("{stem}_part%03d.{ext}"))
+                    } else {
+                        self.resolve_output_path(item, ext, &mut used_outputs)
+                    };
                     let args = ffmpeg_engine::build_simple_args(
                         &item.path,
                         &out,
@@ -1278,6 +1426,19 @@ impl FFmpegStudioApp {
                         probed_dur,
                         eff_gpu,
                     );
+                    let fb = if self.cfg.auto_gpu_fallback && eff_gpu != GpuAccel::Cpu {
+                        Some(ffmpeg_engine::build_simple_args(
+                            &item.path,
+                            &out,
+                            self.simple_task,
+                            self.simple_quality,
+                            &simple_extra,
+                            probed_dur,
+                            GpuAccel::Cpu,
+                        ))
+                    } else {
+                        None
+                    };
                     let safe_spd = simple_extra.speed.clamp(0.25, 4.0);
                     let exp = ffmpeg_engine::compute_expected_duration(
                         probed_dur,
@@ -1285,7 +1446,7 @@ impl FFmpegStudioApp {
                         &simple_extra.trim_end,
                         safe_spd,
                     );
-                    (out, args, safe_spd, exp)
+                    (out, args, fb, safe_spd, exp)
                 } else {
                     match self.dev_tab {
                         DevTab::Video => {
@@ -1298,6 +1459,22 @@ impl FFmpegStudioApp {
                                 eff_gpu,
                                 self.cfg.overwrite,
                             );
+                            let fb = if self.cfg.auto_gpu_fallback
+                                && (self.video_opt.gpu_mode != 1)
+                                && (eff_gpu != GpuAccel::Cpu || self.video_opt.gpu_mode >= 2)
+                            {
+                                let mut cpu_opt = self.video_opt.clone();
+                                cpu_opt.gpu_mode = 1;
+                                Some(ffmpeg_engine::build_video_pro_args(
+                                    &item.path,
+                                    &out,
+                                    &cpu_opt,
+                                    GpuAccel::Cpu,
+                                    self.cfg.overwrite,
+                                ))
+                            } else {
+                                None
+                            };
                             let safe_spd = self.video_opt.speed.clamp(0.25, 4.0);
                             let exp = ffmpeg_engine::compute_expected_duration(
                                 probed_dur,
@@ -1305,7 +1482,7 @@ impl FFmpegStudioApp {
                                 &self.video_opt.trim_end,
                                 safe_spd,
                             );
-                            (out, args, safe_spd, exp)
+                            (out, args, fb, safe_spd, exp)
                         }
                         DevTab::Audio => {
                             let ext = self.audio_opt.format.clone();
@@ -1323,7 +1500,7 @@ impl FFmpegStudioApp {
                                 &self.audio_opt.trim_end,
                                 1.0,
                             );
-                            (out, args, 1.0, exp)
+                            (out, args, None, 1.0, exp)
                         }
                         DevTab::Gif => {
                             let ext = if self.gif_opt.mode == 0 {
@@ -1359,7 +1536,7 @@ impl FFmpegStudioApp {
                             } else {
                                 probed_dur
                             };
-                            (out, args, 1.0, exp)
+                            (out, args, None, 1.0, exp)
                         }
                         DevTab::SubWm => {
                             let ext = self.sub_opt.format.clone();
@@ -1370,7 +1547,7 @@ impl FFmpegStudioApp {
                                 &self.sub_opt,
                                 self.cfg.overwrite,
                             );
-                            (out, args, 1.0, probed_dur)
+                            (out, args, None, 1.0, probed_dur)
                         }
                         DevTab::Custom => {
                             let ext = self.custom_ext.trim().trim_start_matches('.');
@@ -1382,7 +1559,7 @@ impl FFmpegStudioApp {
                                 &self.custom_args,
                                 self.cfg.overwrite,
                             );
-                            (out, args, 1.0, probed_dur)
+                            (out, args, None, 1.0, probed_dur)
                         }
                         DevTab::Merge => unreachable!(),
                     }
@@ -1392,6 +1569,7 @@ impl FFmpegStudioApp {
                     input: item.path.clone(),
                     output: out,
                     args,
+                    fallback_args,
                     temp_files: Vec::new(),
                     speed_factor: spd,
                     expected_duration_sec: exp_dur,
@@ -1406,6 +1584,7 @@ impl FFmpegStudioApp {
 
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.running = true;
+        self.run_started_at = Some(Instant::now());
         self.progress_pct = 0.0;
         self.speed_label.clear();
         self.status_line = tr(&self.cfg.lang, "processing").to_string();
@@ -1456,6 +1635,89 @@ impl FFmpegStudioApp {
             self.probe_rx = None;
         }
         if self.scanning_ffmpeg {
+            ctx.request_repaint();
+        }
+
+        // 1b. Poll Async Background Media Prober (zero UI freeze on folder drop)
+        let mut probed_updates: Vec<(PathBuf, MediaInfo)> = Vec::new();
+        let mut probe_disconnected = false;
+        if let Some(ref rx) = self.media_probe_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(pair) => probed_updates.push(pair),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        probe_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !probed_updates.is_empty() {
+            for (path, info) in probed_updates {
+                if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
+                    item.media_info = Some(info);
+                }
+            }
+            self.sync_natural_dims_from_selected();
+            if !self.items.is_empty() && self.preview_orig_tex.is_none() {
+                self.request_preview_frame(true);
+            }
+            ctx.request_repaint();
+        }
+        if probe_disconnected {
+            self.media_probe_rx = None;
+        } else if self.media_probe_rx.is_some() {
+            ctx.request_repaint();
+        }
+
+        // 1c. Poll Real Audio Waveform Extractor
+        let mut got_wf: Option<(PathBuf, Vec<f32>)> = None;
+        if let Some(ref rx) = self.waveform_rx {
+            if let Ok(pair) = rx.try_recv() {
+                got_wf = Some(pair);
+            }
+        }
+        if let Some((path, bars)) = got_wf {
+            self.waveform_cache.insert(path, bars);
+            self.waveform_rx = None;
+            ctx.request_repaint();
+        }
+
+        // 1d. Poll 1-Click Auto-Crop Black Bars (cropdetect)
+        let mut got_crop: Option<Option<(u32, u32, u32, u32)>> = None;
+        if let Some(ref rx) = self.cropdetect_rx {
+            if let Ok(res) = rx.try_recv() {
+                got_crop = Some(res);
+            }
+        }
+        if let Some(res) = got_crop {
+            self.cropdetect_running = false;
+            self.cropdetect_rx = None;
+            if let Some((cw, ch, cx, cy)) = res {
+                let nw = self.preview_nat_w.max(1) as f32;
+                let nh = self.preview_nat_h.max(1) as f32;
+                self.push_undo();
+                self.crop_mode = true;
+                self.crop_aspect = CropAspect::Free;
+                self.crop_rect = CropRectNorm {
+                    x: (cx as f32 / nw).clamp(0.0, 0.9),
+                    y: (cy as f32 / nh).clamp(0.0, 0.9),
+                    w: (cw as f32 / nw).clamp(0.05, 1.0),
+                    h: (ch as f32 / nh).clamp(0.05, 1.0),
+                };
+                self.sync_preview_crop_string();
+                self.show_toast(format!("✨ Auto-Crop: {cw}:{ch}:{cx}:{cy}"));
+            } else {
+                self.show_toast(if self.cfg.lang == "vi" {
+                    "Không phát hiện viền đen để cắt"
+                } else {
+                    "No black bars detected"
+                });
+            }
+            ctx.request_repaint();
+        }
+        if self.cropdetect_running {
             ctx.request_repaint();
         }
 
@@ -1642,11 +1904,15 @@ impl FFmpegStudioApp {
                             self.speed_label = speed;
                         }
                         if self.is_merge_batch {
-                            for item in &mut self.items {
+                            for &item_idx in &self.job_item_indices {
+                                if let Some(item) = self.items.get_mut(item_idx) {
+                                    item.status = format!("{job_percent:.0}%");
+                                }
+                            }
+                        } else if let Some(&item_idx) = self.job_item_indices.get(job_index) {
+                            if let Some(item) = self.items.get_mut(item_idx) {
                                 item.status = format!("{job_percent:.0}%");
                             }
-                        } else if let Some(item) = self.items.get_mut(job_index) {
-                            item.status = format!("{job_percent:.0}%");
                         }
                     }
                     RunnerEvent::Log(line) => {
@@ -1660,6 +1926,7 @@ impl FFmpegStudioApp {
                         ok,
                         code,
                         output,
+                        output_bytes,
                     } => {
                         let status_str = if ok {
                             tr(&lang, "done").to_string()
@@ -1667,16 +1934,26 @@ impl FFmpegStudioApp {
                             format!("ERR ({code})")
                         };
                         if self.is_merge_batch {
-                            for item in &mut self.items {
-                                item.status = status_str.clone();
-                                if ok {
-                                    item.last_output = Some(output.clone());
+                            for &item_idx in &self.job_item_indices {
+                                if let Some(item) = self.items.get_mut(item_idx) {
+                                    item.status = status_str.clone();
+                                    if ok {
+                                        item.last_output = Some(output.clone());
+                                        if output_bytes > 0 {
+                                            item.output_bytes = Some(output_bytes);
+                                        }
+                                    }
                                 }
                             }
-                        } else if let Some(item) = self.items.get_mut(job_index) {
-                            item.status = status_str;
-                            if ok {
-                                item.last_output = Some(output.clone());
+                        } else if let Some(&item_idx) = self.job_item_indices.get(job_index) {
+                            if let Some(item) = self.items.get_mut(item_idx) {
+                                item.status = status_str;
+                                if ok {
+                                    item.last_output = Some(output.clone());
+                                    if output_bytes > 0 {
+                                        item.output_bytes = Some(output_bytes);
+                                    }
+                                }
                             }
                         }
                         if ok {
@@ -1704,6 +1981,34 @@ impl FFmpegStudioApp {
             }
         }
 
+        if finished {
+            self.running = false;
+            self.is_merge_batch = false;
+            self.run_started_at = None;
+            self.rx = None;
+            if !was_cancelled && all_fail_count == 0 {
+                config::clear_queue_state(self.mode);
+            }
+            if !was_cancelled && all_ok_count > 0 && all_fail_count == 0 {
+                self.show_toast(format!("✓ {}: {all_ok_count} OK", tr(&lang, "done")));
+                if self.cfg.play_sound {
+                    hardware::play_done_sound();
+                }
+                if self.cfg.open_folder_done {
+                    if let Some(ref dir) = self.last_output_dir {
+                        let _ = open::that(dir);
+                    }
+                }
+                if self.cfg.shutdown_done {
+                    hardware::schedule_shutdown();
+                }
+            } else if all_fail_count > 0 {
+                self.show_logs_panel = true;
+                self.show_toast(format!("⚠ {all_fail_count} failed — check Log"));
+            }
+            ctx.request_repaint();
+        }
+
         if self.cfg.taskbar_progress {
             let pct_i = if self.running {
                 self.progress_pct.round() as i32
@@ -1724,37 +2029,18 @@ impl FFmpegStudioApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
         }
-
-        if finished {
-            self.running = false;
-            self.is_merge_batch = false;
-            self.rx = None;
-            config::clear_queue_state(self.mode);
-            if !was_cancelled && all_ok_count > 0 && all_fail_count == 0 {
-                self.show_toast(format!("✓ {}: {all_ok_count} OK", tr(&lang, "done")));
-                if self.cfg.play_sound {
-                    hardware::play_done_sound();
-                }
-                if self.cfg.open_folder_done {
-                    if let Some(ref dir) = self.last_output_dir {
-                        let _ = open::that(dir);
-                    }
-                }
-                if self.cfg.shutdown_done {
-                    hardware::schedule_shutdown();
-                }
-            } else if all_fail_count > 0 {
-                self.show_logs_panel = true;
-                self.show_toast(format!("⚠ {all_fail_count} failed — check Log"));
-            }
-        }
         if self.running {
             ctx.request_repaint();
         }
     }
 
     fn handle_nle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.show_settings || self.inspected_item_idx.is_some() || ctx.wants_keyboard_input() {
+        if self.show_settings || self.inspected_item_idx.is_some() || self.show_cmd_palette || ctx.wants_keyboard_input() {
+            // Allow Escape to close Command Palette or Shortcuts modal
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.show_cmd_palette = false;
+                self.show_shortcuts_modal = false;
+            }
             return;
         }
         let mut do_undo = false;
@@ -1763,9 +2049,16 @@ impl FFmpegStudioApp {
         let mut step_delta: f64 = 0.0;
         let mut mark_in = false;
         let mut mark_out = false;
+        let mut open_palette = false;
+        let mut open_shortcuts = false;
+        let mut shuttle_delta: Option<f64> = None;
 
         ctx.input(|i| {
-            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+            if i.modifiers.command && i.key_pressed(egui::Key::K) {
+                open_palette = true;
+            } else if i.key_pressed(egui::Key::F1) {
+                open_shortcuts = true;
+            } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                 if i.modifiers.shift {
                     do_redo = true;
                 } else {
@@ -1773,8 +2066,12 @@ impl FFmpegStudioApp {
                 }
             } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
                 do_redo = true;
-            } else if i.key_pressed(egui::Key::Space) {
+            } else if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::K) {
                 toggle_play = true;
+            } else if i.key_pressed(egui::Key::J) {
+                shuttle_delta = Some(-0.5);
+            } else if i.key_pressed(egui::Key::L) {
+                shuttle_delta = Some(0.5);
             } else if i.key_pressed(egui::Key::ArrowLeft) {
                 step_delta = -1.0 / 30.0;
             } else if i.key_pressed(egui::Key::ArrowRight) {
@@ -1785,6 +2082,21 @@ impl FFmpegStudioApp {
                 mark_out = true;
             }
         });
+
+        if open_palette {
+            self.show_cmd_palette = true;
+            self.cmd_palette_query.clear();
+            return;
+        }
+        if open_shortcuts {
+            self.show_shortcuts_modal = !self.show_shortcuts_modal;
+            return;
+        }
+        if let Some(ds) = shuttle_delta {
+            let next_spd = (self.video_opt.speed + ds).clamp(0.5, 4.0);
+            self.set_speed_all(next_spd);
+            self.show_toast(format!("⚡ Speed: {next_spd:.1}x"));
+        }
 
         if do_undo {
             self.undo();
@@ -1934,6 +2246,8 @@ impl FFmpegStudioApp {
                         self.preview_orig_tex = None;
                         self.preview_edit_tex = None;
                         self.preview_raw_rgba.clear();
+                        self.preview_loaded_path = None;
+                        self.preview_loaded_ts = -1.0;
                         self.sync_natural_dims_from_selected();
                         config::clear_queue_state(self.mode);
                     }
@@ -1974,6 +2288,42 @@ impl FFmpegStudioApp {
                     ui.add_space(4.0);
                 }
 
+                if !self.items.is_empty() {
+                    let total = self.items.len();
+                    let checked = self.checked_count();
+                    let mut all_checked = checked == total && total > 0;
+                    ui.horizontal(|ui| {
+                        let lbl = if is_vi {
+                            format!("Chọn tất cả ({checked}/{total})")
+                        } else {
+                            format!("Select All ({checked}/{total})")
+                        };
+                        if ui
+                            .add_enabled(!self.running, egui::Checkbox::new(&mut all_checked, egui::RichText::new(lbl).size(11.0).strong()))
+                            .changed()
+                        {
+                            for it in &mut self.items {
+                                it.checked = all_checked;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.running,
+                                    egui::Button::new(egui::RichText::new(if is_vi { "Đảo" } else { "Invert" }).size(10.5)).small(),
+                                )
+                                .on_hover_text(if is_vi { "Đảo ngược lựa chọn" } else { "Invert selection" })
+                                .clicked()
+                            {
+                                for it in &mut self.items {
+                                    it.checked = !it.checked;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+
                 if self.items.is_empty() {
                     egui::Frame::none()
                         .fill(Self::subtle_fill(theme))
@@ -1999,6 +2349,8 @@ impl FFmpegStudioApp {
                     let mut move_up: Option<usize> = None;
                     let mut move_down: Option<usize> = None;
                     let mut inspect_idx: Option<usize> = None;
+                    let mut toggle_check_idx: Option<usize> = None;
+                    let mut open_out_path: Option<PathBuf> = None;
 
                     egui::ScrollArea::vertical()
                         .id_salt("nle_media_pool_scroll")
@@ -2012,6 +2364,13 @@ impl FFmpegStudioApp {
                                         accent.g(),
                                         accent.b(),
                                         38,
+                                    )
+                                } else if !item.checked {
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        Self::subtle_fill(theme).r(),
+                                        Self::subtle_fill(theme).g(),
+                                        Self::subtle_fill(theme).b(),
+                                        120,
                                     )
                                 } else {
                                     Self::subtle_fill(theme)
@@ -2040,15 +2399,27 @@ impl FFmpegStudioApp {
                                         };
 
                                         ui.horizontal(|ui| {
+                                            let mut is_chk = item.checked;
+                                            if ui
+                                                .add_enabled(!self.running, egui::Checkbox::without_text(&mut is_chk))
+                                                .on_hover_text(if is_vi {
+                                                    "Tích chọn để chuyển đổi tệp này"
+                                                } else {
+                                                    "Include this file in conversion"
+                                                })
+                                                .changed()
+                                            {
+                                                toggle_check_idx = Some(idx);
+                                            }
+                                            let name_rt = egui::RichText::new(format!("{kind_icon} {name}"))
+                                                .strong()
+                                                .size(12.0);
+                                            let name_rt = if item.checked { name_rt } else { name_rt.weak() };
                                             if ui
                                                 .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!("{kind_icon} {name}"))
-                                                            .strong()
-                                                            .size(12.0),
-                                                    )
-                                                    .truncate()
-                                                    .sense(egui::Sense::click()),
+                                                    egui::Label::new(name_rt)
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
                                                 )
                                                 .clicked()
                                             {
@@ -2086,11 +2457,34 @@ impl FFmpegStudioApp {
                                         ui.label(egui::RichText::new(meta).weak().size(10.5));
 
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&item.status)
-                                                    .size(10.5)
-                                                    .color(accent),
-                                            );
+                                            if let Some(out_b) = item.output_bytes {
+                                                let saved_pct = if item.size_bytes > 0 {
+                                                    (((item.size_bytes as f64 - out_b as f64)
+                                                        / item.size_bytes as f64)
+                                                        * 100.0)
+                                                        .round() as i32
+                                                } else {
+                                                    0
+                                                };
+                                                let badge = format!(
+                                                    "✓ {} ({}{}%)",
+                                                    theme::format_bytes_short(out_b),
+                                                    if saved_pct >= 0 { "-" } else { "+" },
+                                                    saved_pct.abs()
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(badge)
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(egui::Color32::from_rgb(16, 185, 129)),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new(&item.status)
+                                                        .size(10.5)
+                                                        .color(accent),
+                                                );
+                                            }
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
@@ -2118,6 +2512,19 @@ impl FFmpegStudioApp {
                                                     {
                                                         move_up = Some(idx);
                                                     }
+                                                    if let Some(ref out_p) = item.last_output {
+                                                        if ui
+                                                            .small_button("📂")
+                                                            .on_hover_text(if is_vi {
+                                                                "Mở thư mục tệp đã xuất"
+                                                            } else {
+                                                                "Open output folder"
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            open_out_path = out_p.parent().map(|p| p.to_path_buf());
+                                                        }
+                                                    }
                                                 },
                                             );
                                         });
@@ -2131,6 +2538,14 @@ impl FFmpegStudioApp {
                             }
                         });
 
+                    if let Some(i) = toggle_check_idx {
+                        if let Some(it) = self.items.get_mut(i) {
+                            it.checked = !it.checked;
+                        }
+                    }
+                    if let Some(dir) = open_out_path {
+                        let _ = open::that(dir);
+                    }
                     if let Some(i) = inspect_idx {
                         self.inspected_item_idx = Some(i);
                     }
@@ -2145,15 +2560,30 @@ impl FFmpegStudioApp {
                                 self.sync_preview_crop_string();
                             }
                             self.request_preview_frame(true);
+                            self.request_waveform_for_selected();
                         }
                     }
                     if let Some(i) = move_up {
+                        let prev_path = self.selected_item().map(|x| x.path.clone());
                         self.items.swap(i, i - 1);
                         self.selected_idx = Some(i - 1);
+                        if self.selected_item().map(|x| x.path.clone()) != prev_path {
+                            self.stop_playback();
+                            self.playhead_sec = 0.0;
+                            self.sync_natural_dims_from_selected();
+                            self.request_preview_frame(true);
+                        }
                     }
                     if let Some(i) = move_down {
+                        let prev_path = self.selected_item().map(|x| x.path.clone());
                         self.items.swap(i, i + 1);
                         self.selected_idx = Some(i + 1);
+                        if self.selected_item().map(|x| x.path.clone()) != prev_path {
+                            self.stop_playback();
+                            self.playhead_sec = 0.0;
+                            self.sync_natural_dims_from_selected();
+                            self.request_preview_frame(true);
+                        }
                     }
                     if let Some(i) = remove_idx {
                         self.stop_playback();
@@ -2163,6 +2593,8 @@ impl FFmpegStudioApp {
                             self.preview_orig_tex = None;
                             self.preview_edit_tex = None;
                             self.preview_raw_rgba.clear();
+                            self.preview_loaded_path = None;
+                            self.preview_loaded_ts = -1.0;
                             self.sync_natural_dims_from_selected();
                         } else {
                             self.selected_idx = Some(i.min(self.items.len() - 1));
@@ -2454,7 +2886,24 @@ impl FFmpegStudioApp {
                         }
                     });
                     if self.installing_ffmpeg {
-                        ui.add(egui::ProgressBar::new(self.install_progress).animate(true));
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(self.install_progress.clamp(0.0, 1.0))
+                                    .text(&self.install_status)
+                                    .desired_width((ui.available_width() - 68.0).max(120.0))
+                                    .animate(true),
+                            );
+                            let cancel_btn = egui::Button::new(
+                                egui::RichText::new(if is_vi { "✕ Hủy" } else { "✕ Cancel" })
+                                    .size(11.0)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(220, 38, 38));
+                            if ui.add(cancel_btn).clicked() {
+                                self.cancel_auto_install_ffmpeg();
+                            }
+                        });
                     }
                 });
             ui.add_space(4.0);
@@ -2565,9 +3014,12 @@ impl FFmpegStudioApp {
 
                 ui.add_space(4.0);
 
-                // Interactive Cinema Canvas (strictly sized so Transform Toolbar + Timeline fit without clipping)
-                let controls_overhead = if self.crop_mode { 205.0 } else { 178.0 };
-                let stage_h = (ui.available_height() - controls_overhead).max(115.0);
+                // Interactive Cinema Canvas (strictly sized so Transform Toolbar + Inline Watermark + Timeline fit without clipping)
+                let mut controls_overhead = if self.crop_mode { 208.0 } else { 180.0 };
+                if self.show_watermark_bar {
+                    controls_overhead += 36.0;
+                }
+                let stage_h = (ui.available_height() - controls_overhead).max(110.0);
                 let (stage_rect, stage_resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), stage_h),
                     egui::Sense::click_and_drag(),
@@ -2593,12 +3045,16 @@ impl FFmpegStudioApp {
                         egui::Color32::from_rgb(148, 163, 184),
                     );
                 } else if active_kind == MediaKind::Audio {
-                    // Audio Interactive Waveform Visualizer
-                    let seed = self
-                        .selected_item()
-                        .map(|i| i.path.to_string_lossy().into_owned())
+                    // Real Audio RMS Waveform Visualizer (falls back to placeholder while decoding)
+                    let cur_path = self.selected_item().map(|i| i.path.clone());
+                    let seed = cur_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let bars = preview::generate_waveform_bars(&seed, 64);
+                    let bars = cur_path
+                        .as_ref()
+                        .and_then(|p| self.waveform_cache.get(p).cloned())
+                        .unwrap_or_else(|| preview::generate_waveform_bars(&seed, 64));
                     let dur = self.active_duration_sec();
                     let (in_s, out_s) = self.active_trim_bounds();
                     let in_p = (in_s / dur) as f32;
@@ -2655,16 +3111,48 @@ impl FFmpegStudioApp {
                         egui::Color32::WHITE,
                     );
 
-                    // Live Watermark Overlay
-                    if !self.simple_extra.watermark_text.trim().is_empty() {
-                        let wm = self.simple_extra.watermark_text.trim();
-                        painter.text(
-                            egui::pos2(media_rect.right() - 12.0, media_rect.bottom() - 12.0),
-                            egui::Align2::RIGHT_BOTTOM,
-                            wm,
-                            egui::FontId::proportional(15.0),
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                    // Live Watermark Overlay (reflects exact text, position, color, size & opacity in Simple + Pro Mode)
+                    let (wm_txt, wm_pos, wm_size, wm_col, wm_op) =
+                        if self.cfg.developer_mode && self.dev_tab == DevTab::SubWm && self.sub_opt.txt_enabled {
+                            (
+                                self.sub_opt.txt_content.trim(),
+                                self.sub_opt.txt_pos,
+                                self.sub_opt.txt_size,
+                                self.sub_opt.txt_color.as_str(),
+                                self.simple_extra.watermark_opacity,
+                            )
+                        } else {
+                            (
+                                self.simple_extra.watermark_text.trim(),
+                                self.simple_extra.watermark_pos,
+                                self.simple_extra.watermark_size,
+                                self.simple_extra.watermark_color.as_str(),
+                                self.simple_extra.watermark_opacity,
+                            )
+                        };
+                    if !wm_txt.is_empty() {
+                        let (anchor_pos, align) = match wm_pos {
+                            0 => (egui::pos2(media_rect.left() + 12.0, media_rect.top() + 12.0), egui::Align2::LEFT_TOP),
+                            1 => (egui::pos2(media_rect.right() - 12.0, media_rect.top() + 12.0), egui::Align2::RIGHT_TOP),
+                            2 => (egui::pos2(media_rect.left() + 12.0, media_rect.bottom() - 12.0), egui::Align2::LEFT_BOTTOM),
+                            4 => (media_rect.center(), egui::Align2::CENTER_CENTER),
+                            _ => (egui::pos2(media_rect.right() - 12.0, media_rect.bottom() - 12.0), egui::Align2::RIGHT_BOTTOM),
+                        };
+                        let disp_font_px = (wm_size as f32 * 0.52).clamp(11.0, 28.0);
+                        let fg = theme::watermark_color32(wm_col, wm_op);
+                        let galley = painter.layout_no_wrap(
+                            wm_txt.to_string(),
+                            egui::FontId::proportional(disp_font_px),
+                            fg,
                         );
+                        let text_rect = align.anchor_size(anchor_pos, galley.size());
+                        let bg_alpha = ((wm_op as f32 / 100.0) * 120.0).round() as u8;
+                        painter.rect_filled(
+                            text_rect.expand2(egui::vec2(7.0, 3.0)),
+                            5.0,
+                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, bg_alpha),
+                        );
+                        painter.galley(text_rect.min, galley, fg);
                     }
 
                     // Interactive Before / After Split Wipe
@@ -2811,7 +3299,7 @@ impl FFmpegStudioApp {
                         painter.rect_filled(
                             egui::Rect::from_min_size(
                                 egui::pos2(cr.left() + 6.0, cr.bottom() - 22.0),
-                                egui::vec2((cstr.len() as f32 * 6.8 + 12.0).min(cr.width() - 12.0), 17.0),
+                                egui::vec2((cstr.len() as f32 * 6.8 + 12.0).min((cr.width() - 12.0).max(20.0)), 17.0),
                             ),
                             4.0,
                             egui::Color32::from_rgb(37, 99, 235),
@@ -2961,6 +3449,30 @@ impl FFmpegStudioApp {
                                 self.sync_preview_crop_string();
                             }
                         }
+                        if ui
+                            .add_enabled(
+                                !self.cropdetect_running && !self.items.is_empty(),
+                                egui::Button::new(
+                                    egui::RichText::new(if self.cropdetect_running {
+                                        "⏳..."
+                                    } else if is_vi {
+                                        "✨ Tự cắt viền"
+                                    } else {
+                                        "✨ Auto-Crop"
+                                    })
+                                    .size(11.0),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(if is_vi {
+                                "Tự phát hiện và cắt viền đen (cropdetect)"
+                            } else {
+                                "Auto-detect and remove black bars (cropdetect)"
+                            })
+                            .clicked()
+                        {
+                            self.trigger_auto_crop();
+                        }
                     }
 
                     ui.separator();
@@ -2995,25 +3507,109 @@ impl FFmpegStudioApp {
                         self.toggle_reverse_all();
                     }
 
-                    let wm_on = !self.simple_extra.watermark_text.trim().is_empty();
+                    let wm_on = !self.simple_extra.watermark_text.trim().is_empty() || self.show_watermark_bar;
                     let wm_btn = egui::Button::new(
-                        egui::RichText::new("T Logo")
+                        egui::RichText::new(if is_vi { "🏷 Gắn nhãn" } else { "🏷 Label" })
                             .size(11.0)
                             .color(if wm_on { egui::Color32::WHITE } else { ui.visuals().text_color() }),
                     )
                     .fill(if wm_on { accent } else { Self::subtle_fill(theme) });
-                    if ui.add(wm_btn).clicked() {
-                        self.push_undo();
-                        if wm_on {
-                            self.simple_extra.watermark_text.clear();
-                            self.sub_opt.txt_enabled = false;
+                    if ui
+                        .add(wm_btn)
+                        .on_hover_text(if is_vi {
+                            "Mở thanh chỉnh chữ đóng dấu (vị trí, màu, cỡ chữ)"
                         } else {
-                            self.simple_extra.watermark_text = "© ManhLuu · FFmpeg Studio".into();
-                            self.sub_opt.txt_enabled = true;
-                            self.sub_opt.txt_content = self.simple_extra.watermark_text.clone();
+                            "Toggle inline watermark label editor"
+                        })
+                        .clicked()
+                    {
+                        self.show_watermark_bar = !self.show_watermark_bar;
+                        if self.show_watermark_bar
+                            && self.simple_extra.watermark_text.trim().is_empty()
+                            && !self.cfg.last_watermark_text.trim().is_empty()
+                        {
+                            self.simple_extra.watermark_text = self.cfg.last_watermark_text.clone();
+                            self.sync_watermark_all();
                         }
                     }
                 });
+
+                // v4.0 Inline Watermark / Label Bar (direct edit, position, color, size, opacity — never stuck on default!)
+                if self.show_watermark_bar {
+                    ui.add_space(3.0);
+                    egui::Frame::none()
+                        .fill(Self::subtle_fill(theme))
+                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut wm_changed = false;
+                                ui.label(egui::RichText::new(if is_vi { "Nhãn:" } else { "Label:" }).strong().size(11.0));
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.simple_extra.watermark_text)
+                                            .desired_width(165.0)
+                                            .hint_text(if is_vi { "Nhập chữ gắn nhãn..." } else { "Type watermark text..." }),
+                                    )
+                                    .changed()
+                                {
+                                    wm_changed = true;
+                                }
+                                let pos_lbls = ["Top-L", "Top-R", "Bot-L", "Bot-R", "Center"];
+                                egui::ComboBox::from_id_salt("inline_wm_pos")
+                                    .width(64.0)
+                                    .selected_text(pos_lbls[self.simple_extra.watermark_pos.min(4)])
+                                    .show_ui(ui, |ui| {
+                                        for (i, l) in pos_lbls.iter().enumerate() {
+                                            if ui.selectable_value(&mut self.simple_extra.watermark_pos, i, *l).changed() {
+                                                wm_changed = true;
+                                            }
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("inline_wm_col")
+                                    .width(62.0)
+                                    .selected_text(&self.simple_extra.watermark_color)
+                                    .show_ui(ui, |ui| {
+                                        for c in ["white", "yellow", "cyan", "green", "red", "black"] {
+                                            if ui.selectable_value(&mut self.simple_extra.watermark_color, c.into(), c).changed() {
+                                                wm_changed = true;
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.simple_extra.watermark_size)
+                                            .range(12..=72)
+                                            .suffix("px"),
+                                    )
+                                    .changed()
+                                {
+                                    wm_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.simple_extra.watermark_opacity)
+                                            .range(10..=100)
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    wm_changed = true;
+                                }
+                                if !self.simple_extra.watermark_text.is_empty()
+                                    && ui.small_button("✕").on_hover_text(if is_vi { "Xóa nhãn" } else { "Clear label" }).clicked()
+                                {
+                                    self.simple_extra.watermark_text.clear();
+                                    wm_changed = true;
+                                }
+                                if wm_changed {
+                                    self.sync_watermark_all();
+                                    config::save_config(self.mode, &self.cfg);
+                                }
+                            });
+                        });
+                }
 
                 ui.add_space(4.0);
 
@@ -3272,20 +3868,27 @@ impl FFmpegStudioApp {
             .inner_margin(egui::Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let chk_cnt = self.checked_count();
+                    let tot_cnt = self.items.len();
                     let can_start =
-                        !self.running && !self.items.is_empty() && self.ffmpeg_found && !has_blocking_err;
+                        !self.running && chk_cnt > 0 && self.ffmpeg_found && !has_blocking_err;
+                    let btn_label = if tot_cnt > 0 {
+                        format!("▶  {} ({chk_cnt}/{tot_cnt})", tr(lang, "start_convert"))
+                    } else {
+                        format!("▶  {}", tr(lang, "start_convert"))
+                    };
                     let start_btn = egui::Button::new(
-                        egui::RichText::new(format!("▶  {}", tr(lang, "start_convert")))
+                        egui::RichText::new(btn_label)
                             .strong()
                             .size(13.5)
                             .color(egui::Color32::WHITE),
                     )
                     .fill(if can_start {
-                        egui::Color32::from_rgb(22, 163, 74)
+                        egui::Color32::from_rgb(16, 185, 129)
                     } else {
                         egui::Color32::from_rgb(30, 95, 58)
                     })
-                    .min_size(egui::vec2(185.0, 38.0));
+                    .min_size(egui::vec2(205.0, 38.0));
                     if ui.add_enabled(can_start, start_btn).clicked() {
                         self.start_jobs();
                     }
@@ -3313,6 +3916,24 @@ impl FFmpegStudioApp {
                             ui.label(egui::RichText::new(st).strong().size(11.5));
                             if !self.speed_label.is_empty() {
                                 ui.weak(&self.speed_label);
+                            }
+                            if self.running && self.progress_pct > 2.0 {
+                                if let Some(started) = self.run_started_at {
+                                    let el = started.elapsed().as_secs_f64();
+                                    let frac = (self.progress_pct as f64 / 100.0).clamp(0.02, 0.999);
+                                    let rem = (el * (1.0 - frac) / frac).max(0.0);
+                                    let eta_str = preview::format_timecode(rem, false);
+                                    ui.label(
+                                        egui::RichText::new(if is_vi {
+                                            format!("· Còn ~{eta_str}")
+                                        } else {
+                                            format!("· ETA ~{eta_str}")
+                                        })
+                                        .monospace()
+                                        .size(11.0)
+                                        .weak(),
+                                    );
+                                }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Log").clicked() {
@@ -3358,8 +3979,8 @@ impl FFmpegStudioApp {
     ) {
         let is_vi = lang == "vi";
 
-        // 1. Live Output Size Estimator Compact Strip
-        let total_src_bytes: u64 = self.items.iter().map(|i| i.size_bytes).sum();
+        // 1. Live Output Size Estimator Compact Strip (checked files only)
+        let total_src_bytes: u64 = self.items.iter().filter(|i| i.checked).map(|i| i.size_bytes).sum();
         let src_mb = total_src_bytes as f64 / (1024.0 * 1024.0);
         let dur_opt = self
             .selected_item()
@@ -3479,6 +4100,7 @@ impl FFmpegStudioApp {
                             (SimpleTask::MuteVideo, if is_vi { "🔇 Tắt tiếng" } else { "🔇 Mute Video" }),
                             (SimpleTask::CaptureThumb, if is_vi { "📷 Chụp ảnh bìa" } else { "📷 Thumbnail" }),
                             (SimpleTask::MergeVideos, if is_vi { "🔗 Ghép video" } else { "🔗 Merge Files" }),
+                            (SimpleTask::SplitVideo, if is_vi { "✂ Chia đoạn" } else { "✂ Auto-Split" }),
                         ];
                         let half = (ui.available_width() - 6.0) * 0.5;
                         egui::Grid::new("rust_simple_task_grid")
@@ -3522,6 +4144,7 @@ impl FFmpegStudioApp {
                                 | SimpleTask::MergeVideos
                                 | SimpleTask::CompressImage
                                 | SimpleTask::ReplaceBgm
+                                | SimpleTask::SplitVideo
                         ) {
                             ui.label(egui::RichText::new(tr(lang, "quality")).strong().size(12.0));
                             ui.add_space(3.0);
@@ -3637,6 +4260,47 @@ impl FFmpegStudioApp {
                                 ui.label(if is_vi { "Thời điểm:" } else { "Timestamp:" });
                                 ui.text_edit_singleline(&mut self.simple_extra.thumb_time);
                             });
+                        } else if self.simple_task == SimpleTask::SplitVideo {
+                            ui.label(
+                                egui::RichText::new(if is_vi {
+                                    "Chia nhỏ không giảm chất lượng (-f segment -c copy)"
+                                } else {
+                                    "Lossless Auto-Split (-f segment -c copy)"
+                                })
+                                .strong()
+                                .size(11.5),
+                            );
+                            ui.horizontal(|ui| {
+                                for sec in [30u32, 60, 120, 300] {
+                                    if ui
+                                        .selectable_label(self.simple_extra.split_segment_sec == sec, format!("{sec}s"))
+                                        .clicked()
+                                    {
+                                        self.simple_extra.split_segment_sec = sec;
+                                    }
+                                }
+                                ui.add(
+                                    egui::DragValue::new(&mut self.simple_extra.split_segment_sec)
+                                        .range(5..=3600)
+                                        .suffix("s"),
+                                );
+                            });
+                        } else if self.simple_task == SimpleTask::VideoMp4 {
+                            ui.add_space(4.0);
+                            if ui
+                                .checkbox(
+                                    &mut self.simple_extra.reframe_9x16_blur,
+                                    if is_vi {
+                                        "📱 Dọc 9:16 nền mờ điện ảnh (TikTok/Reels)"
+                                    } else {
+                                        "📱 9:16 Cinematic Blurred Pillar-Box"
+                                    },
+                                )
+                                .changed()
+                                && self.simple_extra.reframe_9x16_blur
+                            {
+                                self.simple_extra.lossless_trim = false;
+                            }
                         }
                     }
                     SimpleInspectorTab::Enhance => {
@@ -3651,14 +4315,19 @@ impl FFmpegStudioApp {
                         );
                         ui.add_space(4.0);
 
-                        ui.checkbox(
-                            &mut self.simple_extra.strip_meta,
-                            if is_vi {
-                                "🛡 Xóa sạch dữ liệu ẩn (-map_metadata -1)\nQuét sạch GPS, tên máy, ngày giờ"
-                            } else {
-                                "🛡 Strip Hidden Metadata (-map_metadata -1)"
-                            },
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.simple_extra.strip_meta,
+                                if is_vi {
+                                    "🛡 Xóa sạch dữ liệu ẩn (-map_metadata -1)\nQuét sạch GPS, tên máy, ngày giờ"
+                                } else {
+                                    "🛡 Strip Hidden Metadata (-map_metadata -1)"
+                                },
+                            )
+                            .changed()
+                        {
+                            self.video_opt.strip_meta = self.simple_extra.strip_meta;
+                        }
                         ui.add_space(4.0);
                         if ui
                             .checkbox(
@@ -3670,9 +4339,12 @@ impl FFmpegStudioApp {
                                 },
                             )
                             .changed()
-                            && self.simple_extra.loudnorm
                         {
-                            self.simple_extra.lossless_trim = false;
+                            self.video_opt.loudnorm = self.simple_extra.loudnorm;
+                            if self.simple_extra.loudnorm {
+                                self.simple_extra.lossless_trim = false;
+                                self.video_opt.lossless_trim = false;
+                            }
                         }
                         ui.add_space(4.0);
                         if ui
@@ -3685,9 +4357,12 @@ impl FFmpegStudioApp {
                                 },
                             )
                             .changed()
-                            && self.simple_extra.denoise
                         {
-                            self.simple_extra.lossless_trim = false;
+                            self.video_opt.denoise = self.simple_extra.denoise;
+                            if self.simple_extra.denoise {
+                                self.simple_extra.lossless_trim = false;
+                                self.video_opt.lossless_trim = false;
+                            }
                         }
                         ui.add_space(4.0);
                         if ui
@@ -3700,25 +4375,83 @@ impl FFmpegStudioApp {
                                 },
                             )
                             .changed()
-                            && self.simple_extra.lossless_trim
                         {
-                            self.simple_extra.loudnorm = false;
-                            self.simple_extra.denoise = false;
+                            self.video_opt.lossless_trim = self.simple_extra.lossless_trim;
+                            if self.simple_extra.lossless_trim {
+                                self.simple_extra.loudnorm = false;
+                                self.simple_extra.denoise = false;
+                                self.video_opt.loudnorm = false;
+                                self.video_opt.denoise = false;
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(if is_vi { "🎨 Chỉnh màu nhanh" } else { "🎨 Color Grading" })
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            let eq_active = self.simple_extra.brightness.abs() > 0.01
+                                || (self.simple_extra.contrast - 1.0).abs() > 0.01
+                                || (self.simple_extra.saturation - 1.0).abs() > 0.01;
+                            if eq_active && ui.small_button("Reset").clicked() {
+                                self.simple_extra.brightness = 0.0;
+                                self.simple_extra.contrast = 1.0;
+                                self.simple_extra.saturation = 1.0;
+                                self.video_opt.brightness = 0.0;
+                                self.video_opt.contrast = 1.0;
+                                self.video_opt.saturation = 1.0;
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.simple_extra.brightness, -0.4..=0.4)
+                                    .text(if is_vi { "Độ sáng" } else { "Bright" }),
+                            )
+                            .changed()
+                        {
+                            self.video_opt.brightness = self.simple_extra.brightness;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.simple_extra.contrast, 0.5..=1.8)
+                                    .text(if is_vi { "Tương phản" } else { "Contrast" }),
+                            )
+                            .changed()
+                        {
+                            self.video_opt.contrast = self.simple_extra.contrast;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.simple_extra.saturation, 0.0..=2.0)
+                                    .text(if is_vi { "Bão hòa" } else { "Saturate" }),
+                            )
+                            .changed()
+                        {
+                            self.video_opt.saturation = self.simple_extra.saturation;
                         }
 
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(if is_vi { "Chữ đóng dấu (Watermark)" } else { "Text Watermark" })
+                            egui::RichText::new(if is_vi { "🏷 Chữ đóng dấu (Watermark)" } else { "🏷 Text Watermark" })
                                 .strong()
                                 .size(11.5),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.simple_extra.watermark_text)
-                                .desired_width(ui.available_width())
-                                .hint_text("© ManhLuu · FFmpeg Studio"),
-                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.simple_extra.watermark_text)
+                                    .desired_width(ui.available_width())
+                                    .hint_text(if is_vi { "Nhập chữ gắn nhãn..." } else { "Type watermark label..." }),
+                            )
+                            .changed()
+                        {
+                            self.sync_watermark_all();
+                        }
                     }
                 });
         } else {
@@ -3990,25 +4723,47 @@ impl FFmpegStudioApp {
                             ui.separator();
                             ui.checkbox(&mut self.sub_opt.txt_enabled, "Text Watermark");
                             if self.sub_opt.txt_enabled {
-                                ui.text_edit_singleline(&mut self.sub_opt.txt_content);
+                                let mut sub_wm_changed = false;
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.sub_opt.txt_content)
+                                            .hint_text(if is_vi { "Nhập chữ gắn nhãn..." } else { "Type watermark text..." }),
+                                    )
+                                    .changed()
+                                {
+                                    sub_wm_changed = true;
+                                }
                                 let pos_lbls = ["Top-L", "Top-R", "Bot-L", "Bot-R", "Center"];
                                 ui.horizontal(|ui| {
                                     egui::ComboBox::from_id_salt("sw_tpos")
                                         .selected_text(pos_lbls[self.sub_opt.txt_pos.min(4)])
                                         .show_ui(ui, |ui| {
                                             for (i, l) in pos_lbls.iter().enumerate() {
-                                                ui.selectable_value(&mut self.sub_opt.txt_pos, i, *l);
+                                                if ui.selectable_value(&mut self.sub_opt.txt_pos, i, *l).changed() {
+                                                    sub_wm_changed = true;
+                                                }
                                             }
                                         });
                                     egui::ComboBox::from_id_salt("sw_tcol")
                                         .selected_text(&self.sub_opt.txt_color)
                                         .show_ui(ui, |ui| {
-                                            for c in ["white", "yellow", "cyan", "black", "red"] {
-                                                ui.selectable_value(&mut self.sub_opt.txt_color, c.into(), c);
+                                            for c in ["white", "yellow", "cyan", "green", "black", "red"] {
+                                                if ui.selectable_value(&mut self.sub_opt.txt_color, c.into(), c).changed() {
+                                                    sub_wm_changed = true;
+                                                }
                                             }
                                         });
                                 });
-                                ui.add(egui::Slider::new(&mut self.sub_opt.txt_size, 14..=72).text("Font px"));
+                                if ui.add(egui::Slider::new(&mut self.sub_opt.txt_size, 14..=72).text("Font px")).changed() {
+                                    sub_wm_changed = true;
+                                }
+                                if sub_wm_changed {
+                                    self.simple_extra.watermark_text = self.sub_opt.txt_content.clone();
+                                    self.simple_extra.watermark_pos = self.sub_opt.txt_pos;
+                                    self.simple_extra.watermark_size = self.sub_opt.txt_size;
+                                    self.simple_extra.watermark_color = self.sub_opt.txt_color.clone();
+                                    self.sync_watermark_all();
+                                }
                             }
                             ui.checkbox(&mut self.sub_opt.img_enabled, "Image Logo Watermark");
                             if self.sub_opt.img_enabled {
@@ -4421,6 +5176,14 @@ impl FFmpegStudioApp {
                                 },
                             );
                             ui.checkbox(
+                                &mut self.draft_cfg.auto_gpu_fallback,
+                                if is_vi {
+                                    "🛡 Tự động chuyển sang CPU nếu GPU encode lỗi"
+                                } else {
+                                    "🛡 Auto-fallback to CPU if GPU encoder fails"
+                                },
+                            );
+                            ui.checkbox(
                                 &mut self.draft_cfg.minimize_to_tray,
                                 if is_vi { "Chạy ngầm Khay hệ thống" } else { "Background System Tray" },
                             );
@@ -4540,6 +5303,164 @@ impl FFmpegStudioApp {
             self.show_settings = false;
         }
     }
+
+    fn render_command_palette(&mut self, ctx: &egui::Context, lang: &str, theme: AppTheme, accent: egui::Color32) {
+        if !self.show_cmd_palette {
+            return;
+        }
+        let is_vi = lang == "vi";
+        let mut open = true;
+        let mut picked: Option<&'static str> = None;
+
+        egui::Window::new(if is_vi { "⌘ Bảng lệnh nhanh (Ctrl+K)" } else { "⌘ Command Palette (Ctrl+K)" })
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([460.0, 310.0])
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.cmd_palette_query)
+                        .desired_width(ui.available_width())
+                        .hint_text(if is_vi {
+                            "Gõ: tiktok, discord, 9:16, split, label, auto-crop, dark..."
+                        } else {
+                            "Type: tiktok, discord, 9:16, split, label, auto-crop, dark..."
+                        }),
+                );
+                edit.request_focus();
+                ui.add_space(4.0);
+                let q = self.cmd_palette_query.trim().to_ascii_lowercase();
+
+                let commands: &[(&'static str, &str, &str)] = &[
+                    ("tiktok_blur", "📱 TikTok 9:16 Nền mờ điện ảnh", "tiktok 9:16 blur vertical reels"),
+                    ("discord_9mb", "💬 Nén Discord < 10 MB (9 MB)", "discord mb target compress"),
+                    ("split_60s", "✂ Chia nhỏ video mỗi 60s (Lossless)", "split segment cut 60s"),
+                    ("label_bar", "🏷 Mở thanh Gắn nhãn / Watermark", "label watermark logo text"),
+                    ("auto_crop", "✨ Tự động cắt viền đen (Auto-Crop)", "crop black bars auto"),
+                    ("select_all", "☑ Chọn tất cả tệp trong hàng đợi", "select all check"),
+                    ("toggle_dev", "⚡ Đổi chế độ Phổ thông ↔ Pro", "pro developer simple mode"),
+                    ("theme_dark", "🌙 Giao diện OLED Dark", "theme dark oled"),
+                    ("theme_light", "☀ Giao diện Light", "theme light"),
+                    ("open_settings", "⚙ Mở Cài đặt", "settings config ffmpeg"),
+                    ("shortcuts", "⌨ Xem bảng Phím tắt (F1)", "shortcuts keys help"),
+                ];
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (id, title, tags) in commands {
+                        if !q.is_empty()
+                            && !title.to_ascii_lowercase().contains(&q)
+                            && !tags.contains(&q)
+                        {
+                            continue;
+                        }
+                        let btn = egui::Button::new(egui::RichText::new(*title).size(12.5))
+                            .fill(Self::subtle_fill(theme))
+                            .min_size(egui::vec2(ui.available_width(), 30.0));
+                        if ui.add(btn).clicked() {
+                            picked = Some(*id);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+                let _ = accent;
+            });
+
+        if !open {
+            self.show_cmd_palette = false;
+        }
+        if let Some(cmd) = picked {
+            self.show_cmd_palette = false;
+            match cmd {
+                "tiktok_blur" => {
+                    self.cfg.developer_mode = false;
+                    self.simple_task = SimpleTask::VideoMp4;
+                    self.simple_extra.reframe_9x16_blur = true;
+                    self.show_toast("✓ TikTok 9:16 Blur");
+                }
+                "discord_9mb" => {
+                    self.cfg.developer_mode = false;
+                    self.simple_task = SimpleTask::TargetSize;
+                    self.simple_extra.target_mb = 9;
+                    self.show_toast("✓ Discord 9 MB");
+                }
+                "split_60s" => {
+                    self.cfg.developer_mode = false;
+                    self.simple_task = SimpleTask::SplitVideo;
+                    self.simple_extra.split_segment_sec = 60;
+                    self.show_toast("✓ Auto-Split 60s");
+                }
+                "label_bar" => {
+                    self.show_watermark_bar = true;
+                }
+                "auto_crop" => {
+                    self.trigger_auto_crop();
+                }
+                "select_all" => {
+                    for it in &mut self.items {
+                        it.checked = true;
+                    }
+                    self.show_toast("✓ Selected all files");
+                }
+                "toggle_dev" => {
+                    self.cfg.developer_mode = !self.cfg.developer_mode;
+                    self.draft_cfg.developer_mode = self.cfg.developer_mode;
+                    config::save_config(self.mode, &self.cfg);
+                }
+                "theme_dark" => {
+                    self.cfg.theme = AppTheme::Dark;
+                    self.draft_cfg.theme = AppTheme::Dark;
+                    config::save_config(self.mode, &self.cfg);
+                }
+                "theme_light" => {
+                    self.cfg.theme = AppTheme::Light;
+                    self.draft_cfg.theme = AppTheme::Light;
+                    config::save_config(self.mode, &self.cfg);
+                }
+                "open_settings" => {
+                    self.draft_cfg = self.cfg.clone();
+                    self.show_settings = true;
+                }
+                "shortcuts" => {
+                    self.show_shortcuts_modal = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn render_shortcuts_modal(&mut self, ctx: &egui::Context, lang: &str) {
+        if !self.show_shortcuts_modal {
+            return;
+        }
+        let is_vi = lang == "vi";
+        let mut open = true;
+        egui::Window::new(if is_vi { "⌨ Phím tắt NLE — FFmpeg Studio v4.0" } else { "⌨ NLE Shortcuts — FFmpeg Studio v4.0" })
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("shortcuts_grid").num_columns(2).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+                    for (k, desc) in [
+                        ("Ctrl + K", if is_vi { "Mở Bảng lệnh nhanh (Command Palette)" } else { "Open Command Palette" }),
+                        ("Space / K", if is_vi { "Phát / Tạm dừng xem trước" } else { "Play / Pause preview" }),
+                        ("J / L", if is_vi { "Giảm / Tăng tốc độ phát (0.5x..4x)" } else { "Slower / Faster playback shuttle" }),
+                        ("← / →", if is_vi { "Tiến / Lùi từng khung hình" } else { "Step -1 / +1 frame" }),
+                        ("I / O", if is_vi { "Đặt điểm cắt đầu (IN) / cuối (OUT)" } else { "Mark Trim IN / OUT" }),
+                        ("Ctrl + Z / Y", if is_vi { "Hoàn tác / Làm lại" } else { "Undo / Redo" }),
+                        ("F1", if is_vi { "Mở / Đóng bảng phím tắt này" } else { "Toggle shortcuts cheatsheet" }),
+                    ] {
+                        ui.label(egui::RichText::new(k).monospace().strong());
+                        ui.label(desc);
+                        ui.end_row();
+                    }
+                });
+            });
+        if !open {
+            self.show_shortcuts_modal = false;
+        }
+    }
 }
 
 impl Drop for FFmpegStudioApp {
@@ -4610,6 +5531,19 @@ impl eframe::App for FFmpegStudioApp {
                             .strong()
                             .size(15.0),
                     );
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgba_unmultiplied(236, 72, 153, 38))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(236, 72, 153)))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(6.0, 1.5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("STUDIO")
+                                    .strong()
+                                    .size(9.5)
+                                    .color(egui::Color32::from_rgb(244, 114, 182)),
+                            );
+                        });
                     ui.separator();
 
                     // 1-Click Mode Switch right on top bar!
@@ -4644,6 +5578,23 @@ impl eframe::App for FFmpegStudioApp {
                         if ui.add(settings_btn).clicked() {
                             self.draft_cfg = self.cfg.clone();
                             self.show_settings = true;
+                        }
+
+                        if ui
+                            .button(egui::RichText::new("?").strong().size(11.5))
+                            .on_hover_text(if is_vi { "Phím tắt NLE (F1)" } else { "NLE Shortcuts (F1)" })
+                            .clicked()
+                        {
+                            self.show_shortcuts_modal = !self.show_shortcuts_modal;
+                        }
+
+                        if ui
+                            .button(egui::RichText::new("⌘ Ctrl+K").monospace().size(11.0))
+                            .on_hover_text(if is_vi { "Bảng lệnh nhanh (Ctrl+K)" } else { "Command Palette (Ctrl+K)" })
+                            .clicked()
+                        {
+                            self.show_cmd_palette = true;
+                            self.cmd_palette_query.clear();
                         }
 
                         // Quick Language Picker
@@ -4822,6 +5773,8 @@ impl eframe::App for FFmpegStudioApp {
         // Modals & Toast
         self.render_media_info_modal(ctx, &lang);
         self.render_settings_modal(ctx);
+        self.render_command_palette(ctx, &lang, theme, accent);
+        self.render_shortcuts_modal(ctx, &lang);
 
         if toast_active && !self.toast_msg.is_empty() {
             egui::Area::new(egui::Id::new("nle_toast"))

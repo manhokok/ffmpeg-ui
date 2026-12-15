@@ -1,9 +1,9 @@
 [package]
 name = "ffmpeg-studio-manhluu"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 authors = ["ManhLuu <yanagifumimitsu@gmail.com>"]
-description = "FFmpeg Studio v3.0.0 — 100% Open Source Native Rust NLE Media Studio by ManhLuu"
+description = "FFmpeg Studio v4.0.0 — 100% Open Source Native Rust NLE Media Studio by ManhLuu"
 repository = "https://github.com/manhokok/ffmpeg-ui"
 license = "MIT"
 build = "build.rs"

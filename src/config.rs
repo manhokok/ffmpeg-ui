@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "3.0.0";
+pub const APP_VERSION: &str = "4.0.0";
 pub const AUTHOR_NAME: &str = "ManhLuu";
 pub const AUTHOR_AFFILIATION: &str =
     "ManhLuu — Sinh viên lớp 06UDPM1 tại Trường Cao đẳng Lý Thái Tổ";
@@ -19,7 +19,7 @@ pub const AUTHOR_PAYPAL: &str = "@yanagifumimitsu";
 pub const AUTHOR_PAYPAL_URL: &str = "https://paypal.me/yanagifumimitsu";
 pub const LICENSE_LINE: &str = "MIT License · 100% Open Source";
 pub const COPYRIGHT_LINE: &str =
-    "© 2026 ManhLuu (06UDPM1 · Cao đẳng Lý Thái Tổ) — FFmpeg Studio v3.0.0 (Open Source Rust)";
+    "© 2026 ManhLuu (06UDPM1 · Cao đẳng Lý Thái Tổ) — FFmpeg Studio v4.0.0 (Open Source Rust)";
 pub const FFMPEG_MANUAL_URL: &str = "https://www.gyan.dev/ffmpeg/builds/";
 pub const FFMPEG_OFFICIAL_URL: &str = "https://ffmpeg.org/download.html";
 
@@ -69,6 +69,16 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     pub taskbar_progress: bool,
     pub auto_check_updates: bool,
+    /// v4.0: Persist user's custom watermark label & style so toggling T Logo never resets to default
+    pub last_watermark_text: String,
+    pub watermark_pos: usize,
+    pub watermark_size: u32,
+    pub watermark_color: String,
+    pub watermark_opacity: u32,
+    /// v4.0: Automatically retry on CPU (libx264/libx265) if GPU encoder fails
+    pub auto_gpu_fallback: bool,
+    /// v4.0: Show live CPU/RAM usage badge in top bar
+    pub show_perf_monitor: bool,
 }
 
 impl Default for AppConfig {
@@ -94,6 +104,13 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             taskbar_progress: true,
             auto_check_updates: true,
+            last_watermark_text: String::new(),
+            watermark_pos: 3, // Bottom-Right
+            watermark_size: 28,
+            watermark_color: "white".to_string(),
+            watermark_opacity: 90,
+            auto_gpu_fallback: true,
+            show_perf_monitor: true,
         }
     }
 }

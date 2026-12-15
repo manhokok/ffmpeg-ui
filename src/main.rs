@@ -5,6 +5,7 @@ mod ffmpeg_engine;
 mod hardware;
 mod i18n;
 mod preview;
+mod theme;
 mod ui;
 
 use eframe::egui;
@@ -104,8 +105,8 @@ fn main() -> eframe::Result<()> {
 
     let mode = config::detect_runtime_mode();
     let title = match mode {
-        config::RuntimeMode::Portable => "FFmpeg Studio [Portable] — ManhLuu (Open Source)",
-        config::RuntimeMode::Installed => "FFmpeg Studio — ManhLuu (Open Source)",
+        config::RuntimeMode::Portable => "FFmpeg Studio v4.0 [Portable] — ManhLuu",
+        config::RuntimeMode::Installed => "FFmpeg Studio v4.0 — ManhLuu",
     };
 
     let mut viewport = egui::ViewportBuilder::default()

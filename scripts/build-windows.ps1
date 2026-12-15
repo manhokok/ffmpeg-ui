@@ -8,7 +8,15 @@
 # =====================================================================
 
 $ErrorActionPreference = "Stop"
-Write-Host "=== Building FFmpeg Studio v3.0.0 (Rust) by ManhLuu (06UDPM1 - lic.edu.vn) ===" -ForegroundColor Cyan
+Write-Host "=== Building FFmpeg Studio v4.0.0 (Rust) by ManhLuu (06UDPM1 - lic.edu.vn) ===" -ForegroundColor Cyan
+
+# Avoid WinLibs ld.exe space-in-path issue on Windows GNU toolchains when USERPROFILE contains spaces
+if (-not $env:RUSTFLAGS) {
+    $hostInfo = (rustc -vV 2>$null | Select-String "host:").ToString()
+    if ($hostInfo -match "windows-gnu") {
+        $env:RUSTFLAGS = "-C link-self-contained=yes"
+    }
+}
 
 # 1. Run unit tests first
 cargo test
@@ -29,7 +37,7 @@ New-Item -ItemType Directory -Force -Path "dist\portable_bundle" | Out-Null
 Copy-Item $exePath "dist\FFmpegStudio.exe" -Force
 Copy-Item $exePath "dist\FFmpegStudio-Portable.exe" -Force
 Copy-Item $exePath "dist\portable_bundle\FFmpegStudio-Portable.exe" -Force
-Set-Content -Path "dist\portable_bundle\portable.flag" -Value "ManhLuu Portable Mode — FFmpeg Studio v3.0.0 (06UDPM1 - lic.edu.vn)" -Encoding UTF8
+Set-Content -Path "dist\portable_bundle\portable.flag" -Value "ManhLuu Portable Mode — FFmpeg Studio v4.0.0 (06UDPM1 - lic.edu.vn)" -Encoding UTF8
 Copy-Item "README.md" "dist\portable_bundle\README.md" -Force
 Copy-Item "LICENSE" "dist\portable_bundle\LICENSE" -Force
 Compress-Archive -Path "dist\portable_bundle\*" -DestinationPath "dist\FFmpegStudio-Portable-ManhLuu.zip" -Force

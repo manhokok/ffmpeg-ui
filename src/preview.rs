@@ -787,6 +787,9 @@ fn run_audio_stream(
                 let _ = c.wait();
             }
         }
+        if is_audio_only {
+            ended_flag.store(true, Ordering::Relaxed);
+        }
         return;
     }
 

@@ -8,7 +8,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !define APP_NAME "FFmpeg Studio"
-!define APP_VERSION "3.0.0"
+!define APP_VERSION "4.0.0"
 !define APP_PUBLISHER "ManhLuu"
 !define APP_EXE "FFmpegStudio.exe"
 !define APP_URL "https://github.com/manhokok/ffmpeg-ui"
@@ -23,14 +23,14 @@ InstallDirRegKey HKCU "Software\ManhLuu\FFmpegStudio" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "3.0.0.0"
-VIAddVersionKey "ProductName" "FFmpeg Studio v3.0.0 Installer (Open Source Rust NLE Edition)"
+VIProductVersion "4.0.0.0"
+VIAddVersionKey "ProductName" "FFmpeg Studio v4.0.0 Installer (Open Source Rust NLE Edition)"
 VIAddVersionKey "CompanyName" "ManhLuu — Lop 06UDPM1, Truong Cao dang Ly Thai To (lic.edu.vn)"
-VIAddVersionKey "FileDescription" "Bo cai dat FFmpeg Studio v3.0.0 Open Source by ManhLuu"
+VIAddVersionKey "FileDescription" "Bo cai dat FFmpeg Studio v4.0.0 Open Source by ManhLuu"
 VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ManhLuu (06UDPM1 - lic.edu.vn) - MIT Open Source"
 VIAddVersionKey "Comments" "GitHub: https://github.com/manhokok/ffmpeg-ui | School: https://lic.edu.vn | Telegram: @FumiMitsu | PayPal: @yanagifumimitsu"
-VIAddVersionKey "FileVersion" "3.0.0.0"
-VIAddVersionKey "ProductVersion" "3.0.0.0"
+VIAddVersionKey "FileVersion" "4.0.0.0"
+VIAddVersionKey "ProductVersion" "4.0.0.0"
 
 !define MUI_ICON "..\assets\app_icon.ico"
 !define MUI_UNICON "..\assets\app_icon.ico"

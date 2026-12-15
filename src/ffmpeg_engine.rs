@@ -31,6 +31,7 @@ pub enum SimpleTask {
     MergeVideos,
     CompressImage,
     ReplaceBgm,
+    SplitVideo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,16 @@ pub struct SimpleExtraOptions {
     pub speed: f64,
     pub reverse: bool,
     pub watermark_text: String,
+    pub watermark_pos: usize,     // 0=Top-L, 1=Top-R, 2=Bot-L, 3=Bot-R, 4=Center
+    pub watermark_size: u32,
+    pub watermark_color: String,
+    pub watermark_opacity: u32,   // 10..=100
+    // v4.0 Color Grading & Smart Reframe & Split
+    pub brightness: f32,          // -0.4..=0.4 (0.0 = neutral)
+    pub contrast: f32,            // 0.5..=1.8 (1.0 = neutral)
+    pub saturation: f32,          // 0.0..=2.0 (1.0 = neutral)
+    pub reframe_9x16_blur: bool,
+    pub split_segment_sec: u32,
 }
 
 impl Default for SimpleExtraOptions {
@@ -87,6 +98,15 @@ impl Default for SimpleExtraOptions {
             speed: 1.0,
             reverse: false,
             watermark_text: String::new(),
+            watermark_pos: 3,
+            watermark_size: 28,
+            watermark_color: "white".to_string(),
+            watermark_opacity: 90,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            reframe_9x16_blur: false,
+            split_segment_sec: 60,
         }
     }
 }
@@ -117,6 +137,15 @@ pub struct VideoProOptions {
     pub keep_subs: bool,
     pub loudnorm: bool,
     pub denoise: bool,
+    // v4.0 Synced Watermark & Color Grading in Video Pro
+    pub watermark_text: String,
+    pub watermark_pos: usize,
+    pub watermark_size: u32,
+    pub watermark_color: String,
+    pub watermark_opacity: u32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
 }
 
 impl Default for VideoProOptions {
@@ -146,6 +175,14 @@ impl Default for VideoProOptions {
             keep_subs: false,
             loudnorm: false,
             denoise: false,
+            watermark_text: String::new(),
+            watermark_pos: 3,
+            watermark_size: 28,
+            watermark_color: "white".to_string(),
+            watermark_opacity: 90,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
         }
     }
 }
@@ -271,6 +308,7 @@ pub struct ConversionJob {
     pub input: PathBuf,
     pub output: PathBuf,
     pub args: Vec<String>,
+    pub fallback_args: Option<Vec<String>>,
     pub temp_files: Vec<PathBuf>,
     pub speed_factor: f64,
     pub expected_duration_sec: Option<f64>,
@@ -290,6 +328,7 @@ pub enum RunnerEvent {
         ok: bool,
         code: i32,
         output: PathBuf,
+        output_bytes: u64,
     },
     AllFinished {
         ok_count: usize,
@@ -388,7 +427,8 @@ pub fn estimate_output_size_mb(
                 let f = if simple_extra.image_format == "avif" { 0.22 } else { 0.32 };
                 (src_mb * f).max(0.02)
             }
-            SimpleTask::MergeVideos => src_mb * 2.0,
+            SimpleTask::MergeVideos => src_mb.max(0.05),
+            SimpleTask::SplitVideo => src_mb.max(0.05),
             SimpleTask::ReplaceBgm => src_mb * dur_ratio,
             SimpleTask::VideoMp4 => {
                 if simple_extra.lossless_trim || simple_quality == SimpleQuality::LosslessCopy {
@@ -544,9 +584,10 @@ fn push_video_codec_args(
             q.clone(),
             "-qp_p".into(),
             q.clone(),
-            "-qp_b".into(),
-            q,
         ]);
+        if enc == "h264_amf" {
+            args.extend(["-qp_b".into(), q]);
+        }
     } else if enc == "prores_ks" {
         args.extend(["-profile:v".into(), "3".into()]);
     }
@@ -575,6 +616,46 @@ fn escape_drawtext(raw: &str) -> String {
         .replace('%', r"\%")
         .replace(',', r"\,")
         .replace(';', r"\;")
+}
+
+fn build_drawtext_filter(
+    text: &str,
+    pos: usize,
+    size: u32,
+    color: &str,
+    opacity_pct: u32,
+) -> String {
+    let esc = escape_drawtext(text);
+    let xy = match pos {
+        0 => "x=24:y=24",
+        1 => "x=w-tw-24:y=24",
+        2 => "x=24:y=h-th-24",
+        4 => "x=(w-tw)/2:y=(h-th)/2",
+        _ => "x=w-tw-24:y=h-th-24",
+    };
+    let col = if color.trim().is_empty() {
+        "white"
+    } else {
+        color.trim()
+    };
+    let alpha = (opacity_pct.clamp(10, 100) as f32) / 100.0;
+    let box_alpha = (alpha * 0.45).clamp(0.08, 0.55);
+    format!(
+        "drawtext=text='{esc}':fontcolor={col}@{alpha:.2}:fontsize={}:{xy}:box=1:boxcolor=black@{box_alpha:.2}:boxborderw=8",
+        size.clamp(12, 96)
+    )
+}
+
+fn build_eq_filter(brightness: f32, contrast: f32, saturation: f32) -> Option<String> {
+    if brightness.abs() < 0.01 && (contrast - 1.0).abs() < 0.01 && (saturation - 1.0).abs() < 0.01 {
+        return None;
+    }
+    Some(format!(
+        "eq=brightness={:.2}:contrast={:.2}:saturation={:.2}",
+        brightness.clamp(-0.5, 0.5),
+        contrast.clamp(0.5, 2.0),
+        saturation.clamp(0.0, 2.0)
+    ))
 }
 
 pub fn build_simple_args(
@@ -617,6 +698,10 @@ pub fn build_simple_args(
         _ => {}
     }
 
+    if let Some(eq) = build_eq_filter(extra.brightness, extra.contrast, extra.saturation) {
+        vf_static.push(eq);
+    }
+
     let mut vf_preview = vf_static.clone();
     if (safe_speed - 1.0).abs() > 0.01 {
         let factor = 1.0 / safe_speed;
@@ -626,9 +711,12 @@ pub fn build_simple_args(
         vf_preview.push("reverse".into());
     }
     if !extra.watermark_text.trim().is_empty() {
-        let esc = escape_drawtext(&extra.watermark_text);
-        let draw = format!(
-            "drawtext=text='{esc}':fontcolor=white:fontsize=28:x=w-tw-24:y=h-th-24:box=1:boxcolor=black@0.45:boxborderw=8"
+        let draw = build_drawtext_filter(
+            &extra.watermark_text,
+            extra.watermark_pos,
+            extra.watermark_size,
+            &extra.watermark_color,
+            extra.watermark_opacity,
         );
         vf_static.push(draw.clone());
         vf_preview.push(draw);
@@ -649,7 +737,8 @@ pub fn build_simple_args(
     }
     let is_lossless = (extra.lossless_trim || quality == SimpleQuality::LosslessCopy)
         && af_chain.is_empty()
-        && vf_preview.is_empty();
+        && vf_preview.is_empty()
+        && !extra.reframe_9x16_blur;
 
     match task {
         SimpleTask::VideoMp4 => {
@@ -671,7 +760,24 @@ pub fn build_simple_args(
                     SimpleQuality::High => (18, "slow", "256k"),
                     _ => (23, "medium", "192k"),
                 };
-                if !vf_preview.is_empty() {
+                if extra.reframe_9x16_blur {
+                    let pre = if vf_preview.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{},", vf_preview.join(","))
+                    };
+                    let fc = format!(
+                        "[0:v]{pre}split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=24:4[b];[fg]scale=1080:-2:force_original_aspect_ratio=decrease[f];[b][f]overlay=(W-w)/2:(H-h)/2[vout]"
+                    );
+                    args.extend([
+                        "-filter_complex".into(),
+                        fc,
+                        "-map".into(),
+                        "[vout]".into(),
+                        "-map".into(),
+                        "0:a?".into(),
+                    ]);
+                } else if !vf_preview.is_empty() {
                     args.extend(["-vf".into(), vf_preview.join(",")]);
                 }
                 push_video_codec_args(&mut args, "libx264", auto_gpu, crf, preset, "", "mp4", true);
@@ -1000,6 +1106,27 @@ pub fn build_simple_args(
         SimpleTask::MergeVideos => {
             return build_merge_preview_args(input, output, false, "mp4", extra.overwrite);
         }
+        SimpleTask::SplitVideo => {
+            let seg = extra.split_segment_sec.max(5);
+            args.extend([
+                "-i".into(),
+                input.to_string_lossy().into_owned(),
+                "-c".into(),
+                "copy".into(),
+                "-map".into(),
+                "0".into(),
+                "-f".into(),
+                "segment".into(),
+                "-segment_time".into(),
+                seg.to_string(),
+                "-reset_timestamps".into(),
+                "1".into(),
+            ]);
+            if extra.strip_meta {
+                args.extend(["-map_metadata".into(), "-1".into()]);
+            }
+            args.push(output.to_string_lossy().into_owned());
+        }
     }
 
     args
@@ -1040,11 +1167,23 @@ pub fn build_video_pro_args(
         let norm = opt.custom_res.trim().replace(['x', 'X'], ":");
         vf.push(format!("scale={norm}"));
     }
+    if let Some(eq) = build_eq_filter(opt.brightness, opt.contrast, opt.saturation) {
+        vf.push(eq);
+    }
     if (safe_speed - 1.0).abs() > 0.01 {
         vf.push(format!("setpts=PTS/{safe_speed:.4}"));
     }
     if opt.reverse {
         vf.push("reverse".into());
+    }
+    if !opt.watermark_text.trim().is_empty() {
+        vf.push(build_drawtext_filter(
+            &opt.watermark_text,
+            opt.watermark_pos,
+            opt.watermark_size,
+            &opt.watermark_color,
+            opt.watermark_opacity,
+        ));
     }
 
     let mut af: Vec<String> = Vec::new();
@@ -1405,6 +1544,7 @@ pub fn build_merge_job(
         input: inputs[0].clone(),
         output: output.to_path_buf(),
         args,
+        fallback_args: None,
         temp_files: vec![list_path],
         speed_factor: 1.0,
         expected_duration_sec: None,
@@ -1525,18 +1665,50 @@ pub fn build_subwm_args(
     if sub_idx.is_some() {
         args.extend([
             "-c:s".into(),
-            if opt.format == "mp4" {
+            if matches!(opt.format.as_str(), "mp4" | "mov") {
                 "mov_text".into()
             } else {
                 "srt".into()
             },
         ]);
     }
-    if opt.format == "mp4" {
+    if matches!(opt.format.as_str(), "mp4" | "mov") {
         args.extend(["-movflags".into(), "+faststart".into()]);
     }
     args.push(output.to_string_lossy().into_owned());
     args
+}
+
+fn split_cli_args(template: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(c);
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                }
+                ch if ch.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 pub fn build_custom_cli_args(
@@ -1551,13 +1723,17 @@ pub fn build_custom_cli_args(
         "-nostdin".into(),
         "-stats".into(),
     ];
-    for tok in template.split_whitespace() {
+    let in_s = input.to_string_lossy();
+    let out_s = output.to_string_lossy();
+    for tok in split_cli_args(template) {
         if tok == "{in}" {
-            args.push(input.to_string_lossy().into_owned());
+            args.push(in_s.clone().into_owned());
         } else if tok == "{out}" {
-            args.push(output.to_string_lossy().into_owned());
+            args.push(out_s.clone().into_owned());
+        } else if tok.contains("{in}") || tok.contains("{out}") {
+            args.push(tok.replace("{in}", &in_s).replace("{out}", &out_s));
         } else {
-            args.push(tok.to_string());
+            args.push(tok);
         }
     }
     args
@@ -1602,22 +1778,18 @@ fn process_stderr_stream<R: Read>(
 
 /// Inserts Eco Mode `-threads N` both globally (decoder cap) and before output (encoder cap).
 pub fn apply_cpu_threads_to_args(args: &[String], cpu_threads: u32) -> Vec<String> {
-    if cpu_threads == 0 || args.is_empty() {
+    if cpu_threads == 0 || args.is_empty() || args.windows(2).any(|w| w[0] == "-threads") {
         return args.to_vec();
     }
     let tc = cpu_threads.clamp(1, 32).to_string();
     let mut out = Vec::with_capacity(args.len() + 4);
     out.push("-threads".to_string());
     out.push(tc.clone());
-    if args.len() >= 1 {
-        let last_idx = args.len() - 1;
-        out.extend(args[..last_idx].iter().cloned());
-        if !args.windows(2).any(|w| w[0] == "-threads") {
-            out.push("-threads".to_string());
-            out.push(tc);
-        }
-        out.push(args[last_idx].clone());
-    }
+    let last_idx = args.len() - 1;
+    out.extend(args[..last_idx].iter().cloned());
+    out.push("-threads".to_string());
+    out.push(tc);
+    out.push(args[last_idx].clone());
     out
 }
 
@@ -1649,82 +1821,96 @@ pub fn spawn_batch_runner(
                 jobs.len(),
                 job.input.display()
             )));
-            let full_args = apply_cpu_threads_to_args(&job.args, cpu_threads);
+            let run_once = |run_args: &[String]| -> Result<i32, std::io::Error> {
+                let full_args = apply_cpu_threads_to_args(run_args, cpu_threads);
+                let mut cmd = Command::new(&ffmpeg_path);
+                cmd.args(&full_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                #[cfg(windows)]
+                {
+                    let prio_flag = match process_priority {
+                        1 => BELOW_NORMAL_PRIORITY_CLASS,
+                        2 => IDLE_PRIORITY_CLASS,
+                        _ => 0,
+                    };
+                    cmd.creation_flags(CREATE_NO_WINDOW | prio_flag);
+                }
+                #[cfg(not(windows))]
+                let _ = process_priority;
 
-            let mut cmd = Command::new(&ffmpeg_path);
-            cmd.args(&full_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                let prio_flag = match process_priority {
-                    1 => BELOW_NORMAL_PRIORITY_CLASS,
-                    2 => IDLE_PRIORITY_CLASS,
-                    _ => 0,
-                };
-                cmd.creation_flags(CREATE_NO_WINDOW | prio_flag);
-            }
-            #[cfg(not(windows))]
-            let _ = process_priority;
+                let mut child = cmd.spawn()?;
+                let stderr = child.stderr.take();
+                if let Ok(mut guard) = active_child.lock() {
+                    *guard = Some(child);
+                }
 
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    let stderr = child.stderr.take();
-                    {
-                        if let Ok(mut guard) = active_child.lock() {
-                            *guard = Some(child);
-                        }
-                    }
-
-                    let mut total_dur = job.expected_duration_sec.unwrap_or(0.0);
-                    if let Some(err_stream) = stderr {
-                        process_stderr_stream(err_stream, |line| {
-                            if total_dur <= 0.0 {
-                                if let Some(cap) = re_dur.captures(&line) {
-                                    let h: f64 = cap[1].parse().unwrap_or(0.0);
-                                    let m: f64 = cap[2].parse().unwrap_or(0.0);
-                                    let s: f64 = cap[3].parse().unwrap_or(0.0);
-                                    total_dur =
-                                        ((h * 3600.0 + m * 60.0 + s) / job.speed_factor).max(0.1);
-                                }
-                            }
-                            if let Some(cap) = re_time.captures(&line) {
+                let mut total_dur = job.expected_duration_sec.unwrap_or(0.0);
+                if let Some(err_stream) = stderr {
+                    process_stderr_stream(err_stream, |line| {
+                        if total_dur <= 0.0 {
+                            if let Some(cap) = re_dur.captures(&line) {
                                 let h: f64 = cap[1].parse().unwrap_or(0.0);
                                 let m: f64 = cap[2].parse().unwrap_or(0.0);
                                 let s: f64 = cap[3].parse().unwrap_or(0.0);
-                                let cur = h * 3600.0 + m * 60.0 + s;
-                                let job_pct = if total_dur > 0.0 {
-                                    ((cur / total_dur) * 100.0).clamp(0.0, 100.0) as f32
-                                } else {
-                                    0.0
-                                };
-                                let overall_pct =
-                                    (((idx as f32) + (job_pct / 100.0)) / total_jobs) * 100.0;
-                                let spd = re_speed
-                                    .captures(&line)
-                                    .map(|c| c[1].to_string())
-                                    .unwrap_or_default();
-                                let _ = tx.send(RunnerEvent::Progress {
-                                    job_index: idx,
-                                    job_percent: job_pct,
-                                    overall_percent: overall_pct.clamp(0.0, 100.0),
-                                    speed: spd,
-                                });
-                            } else {
-                                let _ = tx.send(RunnerEvent::Log(line));
+                                total_dur =
+                                    ((h * 3600.0 + m * 60.0 + s) / job.speed_factor).max(0.1);
                             }
-                        });
-                    }
-
-                    let code = {
-                        let mut guard = active_child.lock().unwrap();
-                        if let Some(mut ch) = guard.take() {
-                            ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
-                        } else {
-                            -1
                         }
-                    };
+                        if let Some(cap) = re_time.captures(&line) {
+                            let h: f64 = cap[1].parse().unwrap_or(0.0);
+                            let m: f64 = cap[2].parse().unwrap_or(0.0);
+                            let s: f64 = cap[3].parse().unwrap_or(0.0);
+                            let cur = h * 3600.0 + m * 60.0 + s;
+                            let job_pct = if total_dur > 0.0 {
+                                ((cur / total_dur) * 100.0).clamp(0.0, 100.0) as f32
+                            } else {
+                                0.0
+                            };
+                            let overall_pct =
+                                (((idx as f32) + (job_pct / 100.0)) / total_jobs) * 100.0;
+                            let spd = re_speed
+                                .captures(&line)
+                                .map(|c| c[1].to_string())
+                                .unwrap_or_default();
+                            let _ = tx.send(RunnerEvent::Progress {
+                                job_index: idx,
+                                job_percent: job_pct,
+                                overall_percent: overall_pct.clamp(0.0, 100.0),
+                                speed: spd,
+                            });
+                        } else {
+                            let _ = tx.send(RunnerEvent::Log(line));
+                        }
+                    });
+                }
+
+                let exit_code = {
+                    let mut guard = active_child.lock().unwrap();
+                    if let Some(mut ch) = guard.take() {
+                        ch.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
+                    } else {
+                        -1
+                    }
+                };
+                Ok(exit_code)
+            };
+
+            match run_once(&job.args) {
+                Ok(mut code) => {
+                    // Smart GPU Auto-Fallback: if GPU encode failed & not cancelled, retry cleanly on CPU
+                    if code != 0 && !cancel_flag.load(Ordering::SeqCst) {
+                        if let Some(ref fb_args) = job.fallback_args {
+                            let _ = tx.send(RunnerEvent::Log(
+                                "⚠ GPU encoder failed — auto-retrying on CPU (libx264/libx265)..."
+                                    .to_string(),
+                            ));
+                            if let Ok(fb_code) = run_once(fb_args) {
+                                code = fb_code;
+                            }
+                        }
+                    }
 
                     for tmp in &job.temp_files {
                         let _ = std::fs::remove_file(tmp);
@@ -1741,6 +1927,7 @@ pub fn spawn_batch_runner(
                     } else {
                         fail_count += 1;
                     }
+                    let output_bytes = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
                     let overall_done = (((idx + 1) as f32) / total_jobs) * 100.0;
                     let _ = tx.send(RunnerEvent::Progress {
                         job_index: idx,
@@ -1753,6 +1940,7 @@ pub fn spawn_batch_runner(
                         ok,
                         code,
                         output: job.output.clone(),
+                        output_bytes,
                     });
                 }
                 Err(e) => {
@@ -1766,6 +1954,7 @@ pub fn spawn_batch_runner(
                         ok: false,
                         code: -1,
                         output: job.output.clone(),
+                        output_bytes: 0,
                     });
                 }
             }
@@ -2008,6 +2197,7 @@ pub fn validate_conversion_plan(
                 | SimpleTask::MuteVideo
                 | SimpleTask::CaptureThumb
                 | SimpleTask::ReplaceBgm
+                | SimpleTask::SplitVideo
         );
     let is_dev_video_only = developer_mode && matches!(dev_tab_idx, 0 | 2 | 4);
     let is_merge = (!developer_mode && simple_task == SimpleTask::MergeVideos)
@@ -2235,7 +2425,10 @@ pub fn validate_conversion_plan(
     if !developer_mode
         && !matches!(
             simple_task,
-            SimpleTask::MergeVideos | SimpleTask::CaptureThumb | SimpleTask::CompressImage
+            SimpleTask::MergeVideos
+                | SimpleTask::CaptureThumb
+                | SimpleTask::CompressImage
+                | SimpleTask::SplitVideo
         )
     {
         if let Some(msg) = check_trim(&simple_extra.trim_start, &simple_extra.trim_end) {
@@ -2279,27 +2472,51 @@ pub fn validate_conversion_plan(
                 fix: None,
             });
         } else {
-            if sub_opt.sub_mode > 0 && sub_opt.sub_path.trim().is_empty() {
-                issues.push(ValidationIssue {
-                    severity: ValidationSeverity::Error,
-                    message: if vi {
-                        "Đã bật phụ đề nhưng chưa chọn tệp .srt / .ass.".into()
-                    } else {
-                        "Subtitle mode is enabled without a subtitle file (.srt / .ass).".into()
-                    },
-                    fix: None,
-                });
+            if sub_opt.sub_mode > 0 {
+                if sub_opt.sub_path.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        message: if vi {
+                            "Đã bật phụ đề nhưng chưa chọn tệp .srt / .ass.".into()
+                        } else {
+                            "Subtitle mode is enabled without a subtitle file (.srt / .ass).".into()
+                        },
+                        fix: None,
+                    });
+                } else if !Path::new(sub_opt.sub_path.trim()).is_file() {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        message: if vi {
+                            "Tệp phụ đề đã chọn không còn tồn tại trên đĩa.".into()
+                        } else {
+                            "Selected subtitle file does not exist.".into()
+                        },
+                        fix: None,
+                    });
+                }
             }
-            if sub_opt.img_enabled && sub_opt.img_path.trim().is_empty() {
-                issues.push(ValidationIssue {
-                    severity: ValidationSeverity::Error,
-                    message: if vi {
-                        "Đã bật Logo ảnh nhưng chưa chọn tệp ảnh PNG/JPG.".into()
-                    } else {
-                        "Image watermark is enabled without a logo image file.".into()
-                    },
-                    fix: None,
-                });
+            if sub_opt.img_enabled {
+                if sub_opt.img_path.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        message: if vi {
+                            "Đã bật Logo ảnh nhưng chưa chọn tệp ảnh PNG/JPG.".into()
+                        } else {
+                            "Image watermark is enabled without a logo image file.".into()
+                        },
+                        fix: None,
+                    });
+                } else if !Path::new(sub_opt.img_path.trim()).is_file() {
+                    issues.push(ValidationIssue {
+                        severity: ValidationSeverity::Error,
+                        message: if vi {
+                            "Tệp Logo ảnh đã chọn không còn tồn tại trên đĩa.".into()
+                        } else {
+                            "Selected logo image file does not exist.".into()
+                        },
+                        fix: None,
+                    });
+                }
             }
             if sub_opt.txt_enabled && sub_opt.txt_content.trim().is_empty() {
                 issues.push(ValidationIssue {
@@ -2747,5 +2964,123 @@ mod tests {
         assert!(!tmp_list.exists(), "temp concat file must be cleaned up");
 
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn regression_fixes_custom_cli_quotes_mov_softsub_hevc_amf_merge_est_and_threads() {
+        // 1. Custom CLI respects quoted arguments containing spaces
+        let cli_args = build_custom_cli_args(
+            Path::new("my clip.mp4"),
+            Path::new("my out.mp4"),
+            r#"-i "{in}" -vf "scale=1280:720, drawtext=text='Hello World'" -c:v libx264 "{out}""#,
+            true,
+        );
+        assert!(cli_args.iter().any(|a| a == "my clip.mp4"));
+        assert!(cli_args.iter().any(|a| a == "my out.mp4"));
+        assert!(cli_args.iter().any(|a| a == "scale=1280:720, drawtext=text='Hello World'"));
+
+        // 2. MOV softsub uses mov_text + faststart (not srt)
+        let mut sw = SubWmOptions::default();
+        sw.format = "mov".into();
+        sw.sub_mode = 2;
+        sw.sub_path = "subs.srt".into();
+        let mov_args = build_subwm_args(Path::new("in.mp4"), Path::new("out.mov"), &sw, true);
+        assert!(mov_args.windows(2).any(|w| w == ["-c:s", "mov_text"]));
+        assert!(mov_args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        // 3. hevc_amf omits unsupported -qp_b while h264_amf includes it
+        let mut vp_hevc = VideoProOptions::default();
+        vp_hevc.vcodec = "libx265".into();
+        vp_hevc.gpu_mode = 4; // AMF
+        let hevc_amf_args = build_video_pro_args(Path::new("in.mp4"), Path::new("out.mp4"), &vp_hevc, GpuAccel::Amf, true);
+        assert!(hevc_amf_args.windows(2).any(|w| w == ["-c:v", "hevc_amf"]));
+        assert!(!hevc_amf_args.iter().any(|a| a == "-qp_b"));
+
+        let mut vp_h264 = VideoProOptions::default();
+        vp_h264.vcodec = "libx264".into();
+        vp_h264.gpu_mode = 4; // AMF
+        let h264_amf_args = build_video_pro_args(Path::new("in.mp4"), Path::new("out.mp4"), &vp_h264, GpuAccel::Amf, true);
+        assert!(h264_amf_args.windows(2).any(|w| w == ["-c:v", "h264_amf"]));
+        assert!(h264_amf_args.iter().any(|a| a == "-qp_b"));
+
+        // 4. MergeVideos size estimator does not double total queue bytes
+        let est = estimate_output_size_mb(
+            100 * 1_048_576,
+            Some(60.0),
+            false,
+            SimpleTask::MergeVideos,
+            SimpleQuality::Balanced,
+            &SimpleExtraOptions::default(),
+            &VideoProOptions::default(),
+        );
+        assert!((est - 100.0).abs() < 0.1, "MergeVideos estimate should equal sum (~100 MB), got {est}");
+
+        // 5. apply_cpu_threads_to_args does not duplicate -threads when already set
+        let custom_threaded = vec!["-y".into(), "-threads".into(), "8".into(), "-i".into(), "in.mp4".into(), "out.mp4".into()];
+        let after = apply_cpu_threads_to_args(&custom_threaded, 2);
+        assert_eq!(after, custom_threaded);
+
+        // 6. SubWm validation catches non-existent subtitle & logo files
+        let mut sw_bad = SubWmOptions::default();
+        sw_bad.sub_mode = 1;
+        sw_bad.sub_path = "nonexistent_sub_file_12345.srt".into();
+        sw_bad.img_enabled = true;
+        sw_bad.img_path = "nonexistent_logo_12345.png".into();
+        let issues = validate_conversion_plan(
+            "en",
+            true,
+            &[PathBuf::from("clip.mp4")],
+            SimpleTask::VideoMp4,
+            &SimpleExtraOptions::default(),
+            4,
+            &VideoProOptions::default(),
+            &AudioProOptions::default(),
+            &MergeProOptions::default(),
+            &sw_bad,
+            "",
+        );
+        assert_eq!(issues.len(), 2);
+    }
+
+    #[test]
+    fn v4_features_watermark_style_eq_reframe_9x16_and_split_video() {
+        let mut extra = SimpleExtraOptions::default();
+        extra.watermark_text = "My Brand".into();
+        extra.watermark_pos = 0; // Top-Left
+        extra.watermark_size = 36;
+        extra.watermark_color = "yellow".into();
+        extra.watermark_opacity = 75;
+        extra.brightness = 0.1;
+        extra.contrast = 1.2;
+        extra.saturation = 1.3;
+        extra.reframe_9x16_blur = true;
+
+        let args = build_simple_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            SimpleTask::VideoMp4,
+            SimpleQuality::Balanced,
+            &extra,
+            Some(30.0),
+            GpuAccel::Cpu,
+        );
+        let fc = args.iter().find(|a| a.contains("boxblur=24:4")).expect("9:16 blur filter_complex");
+        assert!(fc.contains("eq=brightness=0.10:contrast=1.20:saturation=1.30"));
+        assert!(fc.contains("drawtext=text='My Brand':fontcolor=yellow@0.75:fontsize=36:x=24:y=24"));
+
+        // SplitVideo produces lossless segment args
+        extra.split_segment_sec = 45;
+        let split_args = build_simple_args(
+            Path::new("long.mp4"),
+            Path::new("long_part%03d.mp4"),
+            SimpleTask::SplitVideo,
+            SimpleQuality::Balanced,
+            &extra,
+            Some(300.0),
+            GpuAccel::Cpu,
+        );
+        assert!(split_args.windows(2).any(|w| w == ["-f", "segment"]));
+        assert!(split_args.windows(2).any(|w| w == ["-segment_time", "45"]));
+        assert!(split_args.windows(2).any(|w| w == ["-c", "copy"]));
     }
 }
